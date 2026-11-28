@@ -24,7 +24,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/store"
 )
 
-var version = "dev"
+var version = "0.1.0"
 
 func main() {
 	configPath := flag.String("config", "mebot.yaml", "path to YAML config")
