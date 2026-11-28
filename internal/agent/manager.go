@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/format"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
@@ -500,7 +501,11 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 	if text == "" || peerID == 0 {
 		return
 	}
-	for _, chunk := range splitText(text, 3500) {
+	display := format.StripMarkdown(text)
+	if strings.TrimSpace(display) == "" {
+		display = text
+	}
+	for _, chunk := range splitText(display, 3500) {
 		if _, err := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
 			m.log.Error("send private reply", "user_id", peerID, "err", err)
 			return

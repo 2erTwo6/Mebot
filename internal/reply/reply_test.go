@@ -268,3 +268,59 @@ func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
 		t.Fatalf("prompt missing first message: %s", promptText)
 	}
 }
+
+func TestGroupReplyStripsMarkdownForSendButKeepsHistory(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("{\"choices\":[{\"message\":{\"content\":\"**你好**，这是 `code`\"},\"finish_reason\":\"stop\"}]}"))
+	}))
+	defer llmSrv.Close()
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Groups: config.GroupsConfig{
+			Reply:   config.ReplyConfig{Cooldown: 0},
+			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+		},
+		LLM:   config.LLMConfig{Group: config.Endpoint{}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+	}
+	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
+	engine := New(st, cfg, client, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 2, "g")
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "hi"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	engine.Submit(model.Trigger{SessionID: s.ID, Reason: model.TriggerMention, SenderName: "a", SelfID: 999}, 2, "g")
+
+	var sent string
+	select {
+	case seg := <-sender.ch:
+		for _, s := range seg {
+			if s.Type == "text" {
+				sent += s.Data["text"].(string)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reply not sent")
+	}
+	if sent != "你好，这是 code" {
+		t.Fatalf("sent = %q", sent)
+	}
+	max, _ := st.MaxMessageID(ctx, s.ID)
+	msgs, _ := st.ListMessagesUpTo(ctx, s.ID, max, 10)
+	if len(msgs) < 2 || msgs[len(msgs)-1].PlainText() != "**你好**，这是 `code`" {
+		t.Fatalf("stored = %#v", msgs)
+	}
+}

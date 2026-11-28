@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/format"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
@@ -286,10 +287,13 @@ func (w *groupWorker) reply(t *model.Trigger) {
 }
 
 func (w *groupWorker) send(text string, t *model.Trigger) bool {
-	parts := []string{text}
-	if len(text) > 3500 {
-		parts = splitText(text, 3500)
+	display := format.StripMarkdown(text)
+	if strings.TrimSpace(display) == "" {
+		return true
 	}
+	parts := splitText(display, 3500)
+	var firstPlatformID *int64
+	sent := false
 	for i, part := range parts {
 		segments := make([]onebot.Segment, 0, 3)
 		if i == 0 && w.engine.cfg.Groups.Reply.Quote && t.TriggerMessageID != 0 {
@@ -304,24 +308,31 @@ func (w *groupWorker) send(text string, t *model.Trigger) bool {
 			w.engine.log.Error("send group reply failed", "group_id", w.groupID, "err", err)
 			return false
 		}
-		now := time.Now().UnixMilli()
-		var platformID *int64
-		if msgID != 0 {
-			mid := msgID
-			platformID = &mid
+		if i == 0 {
+			sent = true
+			if msgID != 0 {
+				mid := msgID
+				firstPlatformID = &mid
+			}
 		}
-		msg := &model.Message{
-			SessionID:         w.sessionID,
-			Role:              "assistant",
-			SenderName:        w.engine.cfg.BotName,
-			Parts:             []model.Part{{Type: model.PartText, Text: part}},
-			PlatformMessageID: platformID,
-			EventTime:         now,
-			CreatedAt:         now,
-		}
-		if _, _, err := w.engine.store.InsertMessageWithImages(w.engine.ctx, msg, nil); err != nil {
-			w.engine.log.Error("store group reply", "err", err)
-		}
+	}
+	if !sent {
+		return true
+	}
+	// Store the original Markdown so the model's own history keeps the rich
+	// form, while QQ only ever sees the cleaned text.
+	now := time.Now().UnixMilli()
+	msg := &model.Message{
+		SessionID:         w.sessionID,
+		Role:              "assistant",
+		SenderName:        w.engine.cfg.BotName,
+		Parts:             []model.Part{{Type: model.PartText, Text: text}},
+		PlatformMessageID: firstPlatformID,
+		EventTime:         now,
+		CreatedAt:         now,
+	}
+	if _, _, err := w.engine.store.InsertMessageWithImages(w.engine.ctx, msg, nil); err != nil {
+		w.engine.log.Error("store group reply", "err", err)
 	}
 	_ = w.engine.store.TouchSessionBotReply(w.engine.ctx, w.sessionID, time.Now().UnixMilli())
 	return true
