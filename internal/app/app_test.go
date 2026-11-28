@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,4 +275,83 @@ func dialWS(t *testing.T, ts *httptest.Server, token, selfID string) *websocket.
 		t.Fatal(err)
 	}
 	return c
+}
+
+func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var calls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"不该出现"},"finish_reason":"stop"}]}`))
+	}))
+	defer llmSrv.Close()
+	cfg := &config.Config{
+		OwnerQQ: 42, BotName: "Mebot",
+		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100}},
+		LLM: config.LLMConfig{
+			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
+			Private: config.PrivateLLM{
+				Orchestrator: config.Endpoint{BaseURL: llmSrv.URL, Model: "o", Timeout: config.Duration(5 * time.Second)},
+				Worker:       config.Endpoint{BaseURL: llmSrv.URL, Model: "w", Timeout: config.Duration(5 * time.Second)},
+			},
+		},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
+			MaxParallelTasks: 1, MaxSteps: 2, TaskTimeout: config.Duration(5 * time.Second),
+			AskTimeout: config.Duration(5 * time.Second), FrontdeskBashTimeout: config.Duration(2 * time.Second),
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ob := onebot.NewServer(cfg.OneBot, nil)
+	mp := media.New(st, cfg.Image, t.TempDir(), nil, nil)
+	re := reply.New(st, cfg, llm.New(cfg.LLM.Group, nil), ob, nil)
+	am := agent.New(st, cfg, llm.New(cfg.LLM.Private.Orchestrator, nil), llm.New(cfg.LLM.Private.Worker, nil), ob, nil)
+	application := New(cfg, nil, st, ob, mp, re, am)
+	mp.Start(ctx)
+	re.Start(ctx)
+	am.Start(ctx)
+	go application.Run(ctx)
+	defer application.Close()
+	defer ob.Close()
+	ts := httptest.NewServer(ob.Handler())
+	defer ts.Close()
+	c := dialWS(t, ts, "tok", "999")
+	defer c.Close()
+
+	event := map[string]any{
+		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 12,
+		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
+		"message": []any{map[string]any{"type": "image", "data": map[string]any{"url": "http://127.0.0.1:1/x.jpg", "file": "x.jpg"}}},
+	}
+	body, _ := json.Marshal(event)
+	if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+	if _, _, err := c.ReadMessage(); err == nil {
+		t.Fatal("image-only message must not trigger a reply")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("llm calls = %d", calls.Load())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess, _ := st.GetSession(ctx, "qq:private:42")
+		if sess != nil {
+			max, _ := st.MaxMessageID(ctx, sess.ID)
+			msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 10)
+			if len(msgs) == 1 && msgs[0].Role == "user" {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("image message was not stored as context")
 }

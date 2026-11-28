@@ -173,9 +173,20 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 		a.log.Error("ingest private message", "err", err)
 		return
 	}
-	if inserted {
+	if inserted && hasReplyText(p) {
 		a.agent.SubmitUser(session, msg)
 	}
+}
+
+// hasReplyText reports whether a message carries visible text worth waking the
+// model for. Pure images and pure files are stored as context only.
+func hasReplyText(p *onebot.Parsed) bool {
+	for _, part := range p.Parts {
+		if part.Type == model.PartText && strings.TrimSpace(part.Text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *model.Session) (*model.Message, bool, error) {
