@@ -90,10 +90,12 @@ func Parse(ev *Event) (*Parsed, error) {
 		case "image":
 			// SnowLuma surfaces stickers/custom emoji/market faces as image
 			// segments with sub_type=1, summary "[动画表情]" or an emoji_id.
-			// They are decoration, not content: never download them.
-			if dataInt64(seg.Data, "sub_type") == 1 ||
+			// Group stickers become real images so the caption pipeline can
+			// describe them; private stickers stay as decoration text.
+			sticker := dataInt64(seg.Data, "sub_type") == 1 ||
 				strings.Contains(dataString(seg.Data, "summary"), "动画表情") ||
-				strings.TrimSpace(dataString(seg.Data, "emoji_id")) != "" {
+				strings.TrimSpace(dataString(seg.Data, "emoji_id")) != ""
+			if sticker && p.Kind != model.ChatGroup {
 				p.Parts = append(p.Parts, model.Part{Type: model.PartFace, Text: "[表情包]"})
 				continue
 			}

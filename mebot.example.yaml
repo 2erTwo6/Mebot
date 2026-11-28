@@ -54,7 +54,7 @@ llm:
     supports_vision: true
     timeout: 120s
 
-  # 图片转述只用于群聊；私聊固定不转述，直接把原图交给支持视觉的前台模型。
+  # 图片转述只用于群聊（含 QQ 表情包）；私聊固定不转述，直接把原图交给支持视觉的前台模型。
   # 要启用群聊转述：设置 image.caption.enabled: true，并补上下面这段：
   # vlm:
   #   base_url: "https://your-vlm-endpoint/v1"
