@@ -96,3 +96,34 @@ func TestParsePrivateFile(t *testing.T) {
 		t.Fatalf("part = %#v", part)
 	}
 }
+
+func TestParseImageStickerIsNotDownloaded(t *testing.T) {
+	mk := func(data string) *Parsed {
+		raw := []byte(`{"time":1,"self_id":999,"post_type":"message","message_type":"private","sub_type":"friend","user_id":42,"message_id":9,"sender":{"user_id":42,"nickname":"owner"},"message":` + data + `}`)
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Raw = raw
+		p, err := Parse(&ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	sticker := mk(`[{"type":"image","data":{"url":"http://x/a.gif","file":"a.gif","sub_type":1,"summary":"[动画表情]"}}]`)
+	if len(sticker.Images) != 0 {
+		t.Fatalf("sticker must not be queued for download: %#v", sticker.Images)
+	}
+	if len(sticker.Parts) != 1 || sticker.Parts[0].Type != model.PartFace {
+		t.Fatalf("sticker parts = %#v", sticker.Parts)
+	}
+	market := mk(`[{"type":"image","data":{"url":"http://x/b.gif","file":"b.gif","emoji_id":"abc"}}]`)
+	if len(market.Images) != 0 || market.Parts[0].Type != model.PartFace {
+		t.Fatalf("market face parts = %#v images=%#v", market.Parts, market.Images)
+	}
+	normal := mk(`[{"type":"image","data":{"url":"http://x/c.jpg","file":"c.jpg","sub_type":0}}]`)
+	if len(normal.Images) != 1 || normal.Parts[0].Type != model.PartImage {
+		t.Fatalf("normal image parts = %#v images=%#v", normal.Parts, normal.Images)
+	}
+}
