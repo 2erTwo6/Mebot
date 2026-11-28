@@ -1,0 +1,114 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+const minimalYAML = `
+owner_qq: 12345
+bot_name: TestBot
+data_dir: ./data
+onebot:
+  access_token: "${TEST_ONEBOT_TOKEN}"
+groups:
+  allow: [67890]
+  reply:
+    cooldown: 2s
+llm:
+  group:
+    base_url: https://example.com/v1
+    api_key: "${TEST_LLM_KEY}"
+    model: group-model
+    supports_vision: true
+  private:
+    orchestrator:
+      model: orch-model
+    worker:
+      model: worker-model
+image:
+  caption:
+    enabled: false
+agent:
+  workspace: ./ws
+`
+
+func TestLoadExpandsEnvAndResolvesPaths(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OneBot.AccessToken != "tok" || cfg.LLM.Group.APIKey != "key" {
+		t.Fatalf("env not expanded: %#v", cfg)
+	}
+	if cfg.DataDir != filepath.Join(dir, "data") {
+		t.Fatalf("data dir = %q", cfg.DataDir)
+	}
+	if cfg.Agent.Workspace != filepath.Join(dir, "ws") {
+		t.Fatalf("workspace = %q", cfg.Agent.Workspace)
+	}
+	if cfg.Groups.Reply.Cooldown.D().Seconds() != 2 {
+		t.Fatalf("cooldown = %v", cfg.Groups.Reply.Cooldown)
+	}
+	if cfg.LLM.Private.Orchestrator.BaseURL != "https://example.com/v1" {
+		t.Fatalf("orchestrator did not inherit base url: %#v", cfg.LLM.Private.Orchestrator)
+	}
+	if !cfg.GroupAllowed(67890) || cfg.GroupAllowed(1) {
+		t.Fatal("group allowlist failed")
+	}
+}
+
+func TestMissingEnvFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected missing env error")
+	}
+}
+
+func TestUnknownFieldFails(t *testing.T) {
+	dir := t.TempDir()
+	body := minimalYAML + "\nnot_a_field: 1\n"
+	path := filepath.Join(dir, "mebot.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected strict YAML error")
+	}
+}
+
+func TestDurationAcceptsSecondsInteger(t *testing.T) {
+	var d Duration
+	if err := yaml.Unmarshal([]byte("5"), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.D().Seconds() != 5 {
+		t.Fatalf("duration = %v", d.D())
+	}
+}
+
+func TestParseActiveWindow(t *testing.T) {
+	start, end, err := ParseActiveWindow("09:30-23:15")
+	if err != nil || start != 9*60+30 || end != 23*60+15 {
+		t.Fatalf("start=%d end=%d err=%v", start, end, err)
+	}
+	if _, _, err := ParseActiveWindow("bad"); err == nil {
+		t.Fatal("expected error")
+	}
+}

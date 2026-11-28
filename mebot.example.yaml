@@ -1,0 +1,102 @@
+# Mebot 示例配置。复制为 mebot.yaml 后修改。
+# 字符串中的美元花括号变量会在启动时展开；变量缺失会直接报错退出。
+
+owner_qq: 10001          # 只允许这个 QQ 私聊机器人，也是群命令的唯一管理员
+bot_name: Mebot
+timezone: Asia/Shanghai
+data_dir: ./data         # SQLite、图片、worker 工作区都在这里
+
+onebot:
+  # Mebot 作为反向 WebSocket 服务端；SnowLuma 用 WS Client 连进来。
+  listen: "127.0.0.1:6700"
+  path: "/onebot/v11/ws"
+  access_token: "${ONEBOT_TOKEN}"
+  read_limit: 33554432
+
+groups:
+  allow: [123456789]     # 允许处理的群号；建议先只填测试群
+  allow_all: false
+  triggers:
+    mention: true        # @ 机器人
+    reply_to_bot: true   # 回复机器人的消息
+    wake_prefixes: ["mebot:", "小助手:"]  # 文本前缀唤醒（存入对话前会去掉）
+    keywords: []         # 命中即接话，例如 ["Mebot", "机器人怎么看"]
+    ignore_at_all: true
+  reply:
+    quote: true          # 回复时引用触发消息
+    at_sender: false     # 是否额外 @ 发送者
+    cooldown: 8s         # 同群两次回复的最小间隔
+  context:
+    max_tokens: 12000    # 群 prompt 的近似 token 预算
+    max_messages: 300    # 群 prompt 最多携带的最近消息数
+  proactive:
+    enabled: false       # 主动接话默认关闭，避免刷屏
+    check_interval: 1m
+    active_window: "09:00-23:00"
+    min_recent: 30m      # 群最近 30 分钟内有消息才考虑
+    cooldown: 2h         # 距上次机器人发言/主动尝试至少 2 小时
+    probability: 0.15    # 每次检查的触发概率
+    daily_cap: 3         # 每个群每天最多主动尝试次数
+
+llm:
+  # 群聊模型：建议使用支持视觉的模型，未完成转述的图片会直接给它。
+  group:
+    base_url: "${LLM_BASE_URL}"
+    api_key: "${LLM_API_KEY}"
+    model: "${LLM_MODEL}"
+    supports_vision: true
+    timeout: 120s
+    max_tokens: 800
+    temperature: 0.7
+
+  # 默认不启用图片转述（group 模型自己看原图即可）。
+  # 如果要启用：设置 image.caption.enabled: true，并补上下面这段：
+  # vlm:
+  #   base_url: "https://your-vlm-endpoint/v1"
+  #   api_key: "sk-..."
+  #   model: "your-vision-model"
+  #   timeout: 180s
+  #   max_tokens: 400
+  #   temperature: 0.2
+
+  private:
+    # 不写 base_url/api_key 时继承 llm.group；这里只换模型。
+    orchestrator:
+      model: "${LLM_MODEL}"
+      supports_vision: false
+      timeout: 120s
+      max_tokens: 1500
+    worker:
+      model: "${LLM_MODEL}"
+      timeout: 300s
+      max_tokens: 3000
+
+image:
+  max_bytes: 20971520    # 20 MiB
+  download_timeout: 30s
+  caption:
+    enabled: false       # 开启前先配置 llm.vlm
+    concurrency: 1
+    retries: 2
+    max_images_per_request: 6
+    grace: 0s
+    vision_max_edge: 1568
+    # prompt: "请用中文客观描述这张图片……"
+  dedup:
+    phash_distance: 6    # 两图 pHash 汉明距离 <= 6
+    dhash_distance: 8    # 且 dHash 距离 <= 8，视为近似重复
+    window: 720h
+    candidates: 5000
+
+agent:
+  workspace: ./data/workspace
+  max_parallel_tasks: 2
+  max_steps: 30
+  task_timeout: 20m
+  shell_timeout: 120s
+  max_output_bytes: 32768
+  max_tasks_per_user: 10
+
+log:
+  level: info            # debug | info | warn | error
+  format: text           # text | json

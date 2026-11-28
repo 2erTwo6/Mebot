@@ -1,0 +1,959 @@
+// Package store owns Mebot's SQLite persistence. All SQL lives here so the
+// rest of the application never depends on driver details.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+
+	"github.com/2erTwo6/mebot/internal/model"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// Store is a SQLite-backed repository. One process owns one Store; writes are
+// serialized by a single connection to avoid SQLITE_BUSY under personal-scale
+// load.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// Open opens (and creates if needed) the database, applies migrations and
+// configures WAL/foreign keys.
+func Open(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("database path is empty")
+	}
+	path = filepath.Clean(path)
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	}
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	s := &Store{db: db, path: path}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Path returns the database file path.
+func (s *Store) Path() string { return s.path }
+
+func (s *Store) migrate() error {
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("read embedded migrations: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		version, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
+		if err != nil {
+			return fmt.Errorf("invalid migration name %q: %w", name, err)
+		}
+		var exists int
+		err = s.db.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, version).Scan(&exists)
+		if err != nil {
+			return fmt.Errorf("check migration %d: %w", version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+		body, err := migrationFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+		if err := s.applyMigration(version, string(body)); err != nil {
+			return fmt.Errorf("apply migration %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyMigration(version int, body string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range splitStatements(body) {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("statement %q: %w", firstLine(stmt), err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, NowMS()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func splitStatements(body string) []string {
+	var out []string
+	var b strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+		if strings.HasSuffix(trimmed, ";") {
+			stmt := strings.TrimSpace(b.String())
+			stmt = strings.TrimSuffix(stmt, ";")
+			stmt = strings.TrimSpace(stmt)
+			if stmt != "" {
+				out = append(out, stmt)
+			}
+			b.Reset()
+		}
+	}
+	if rest := strings.TrimSpace(b.String()); rest != "" {
+		out = append(out, strings.TrimSuffix(rest, ";"))
+	}
+	return out
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// NowMS returns the current Unix time in milliseconds.
+func NowMS() int64 { return time.Now().UnixMilli() }
+
+func newID() string { return uuid.NewString() }
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+func (s *Store) EnsureSession(ctx context.Context, kind model.ChatKind, peerID int64, displayName string) (*model.Session, error) {
+	id := fmt.Sprintf("qq:%s:%d", kind, peerID)
+	now := NowMS()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions(id, platform, kind, peer_id, display_name, created_at, updated_at)
+		VALUES(?, 'qq', ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE sessions.display_name END,
+			updated_at = excluded.updated_at`,
+		id, string(kind), peerID, displayName, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("ensure session: %w", err)
+	}
+	return s.GetSession(ctx, id)
+}
+
+func (s *Store) GetSession(ctx context.Context, id string) (*model.Session, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, platform, kind, peer_id, display_name, active_conversation_id,
+		       last_message_at, last_bot_reply_at, created_at, updated_at
+		FROM sessions WHERE id = ?`, id)
+	return scanSession(row)
+}
+
+func scanSession(row interface{ Scan(...any) error }) (*model.Session, error) {
+	var v model.Session
+	err := row.Scan(&v.ID, &v.Platform, &v.Kind, &v.PeerID, &v.DisplayName,
+		&v.ActiveConversationID, &v.LastMessageAt, &v.LastBotReplyAt, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// ListSessions returns all sessions of a given kind, used by proactive mode
+// when allow_all is enabled.
+func (s *Store) ListSessions(ctx context.Context, kind model.ChatKind) ([]model.Session, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, platform, kind, peer_id, display_name, active_conversation_id,
+		       last_message_at, last_bot_reply_at, created_at, updated_at
+		FROM sessions WHERE kind = ? ORDER BY updated_at DESC`, string(kind))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Session
+	for rows.Next() {
+		v, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetActiveConversation(ctx context.Context, sessionID, conversationID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`,
+		conversationID, NowMS(), sessionID)
+	return err
+}
+
+func (s *Store) TouchSessionMessage(ctx context.Context, sessionID string, at int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`, at, NowMS(), sessionID)
+	return err
+}
+
+func (s *Store) TouchSessionBotReply(ctx context.Context, sessionID string, at int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_bot_reply_at = ?, updated_at = ? WHERE id = ?`, at, NowMS(), sessionID)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Conversations
+// ---------------------------------------------------------------------------
+
+func scanConversation(row interface{ Scan(...any) error }) (*model.Conversation, error) {
+	var v model.Conversation
+	err := row.Scan(&v.ID, &v.SessionID, &v.Kind, &v.Title, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) GetConversation(ctx context.Context, id string) (*model.Conversation, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE id = ?`, id)
+	return scanConversation(row)
+}
+
+// EnsureGroupConversation returns the single conversation of a group session,
+// creating it (and setting it active) on first use.
+func (s *Store) EnsureGroupConversation(ctx context.Context, sessionID, title string) (*model.Conversation, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE session_id = ? AND kind = 'group'`, sessionID)
+	conv, err := scanConversation(row)
+	if err != nil {
+		return nil, err
+	}
+	if conv != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return conv, nil
+	}
+	now := NowMS()
+	conv = &model.Conversation{ID: newID(), SessionID: sessionID, Kind: model.ChatGroup, Title: title, CreatedAt: now, UpdatedAt: now}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO conversations(id, session_id, kind, title, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+		conv.ID, conv.SessionID, conv.Kind, conv.Title, conv.CreatedAt, conv.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, conv.ID, now, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return conv, nil
+}
+
+// CreatePrivateConversation creates a new private conversation and makes it
+// the session's active conversation.
+func (s *Store) CreatePrivateConversation(ctx context.Context, sessionID, title string) (*model.Conversation, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := NowMS()
+	conv := &model.Conversation{ID: newID(), SessionID: sessionID, Kind: model.ChatPrivate, Title: title, CreatedAt: now, UpdatedAt: now}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO conversations(id, session_id, kind, title, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+		conv.ID, conv.SessionID, conv.Kind, conv.Title, conv.CreatedAt, conv.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, conv.ID, now, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return conv, nil
+}
+
+// GetActiveConversation returns the conversation currently selected by the
+// session, or nil when none exists.
+func (s *Store) GetActiveConversation(ctx context.Context, sessionID string) (*model.Conversation, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT c.id, c.session_id, c.kind, c.title, c.created_at, c.updated_at
+		FROM conversations c
+		JOIN sessions s ON s.active_conversation_id = c.id
+		WHERE s.id = ?`, sessionID)
+	return scanConversation(row)
+}
+
+func (s *Store) ListConversations(ctx context.Context, sessionID string) ([]model.Conversation, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Conversation
+	for rows.Next() {
+		c, err := scanConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+// DeleteConversation removes a conversation and, if it was active, selects the
+// newest remaining conversation (possibly none).
+func (s *Store) DeleteConversation(ctx context.Context, sessionID, conversationID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND session_id = ?`, conversationID, sessionID); err != nil {
+		return err
+	}
+	var active string
+	if err := tx.QueryRowContext(ctx, `SELECT active_conversation_id FROM sessions WHERE id = ?`, sessionID).Scan(&active); err != nil {
+		return err
+	}
+	if active == conversationID {
+		var next string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1`, sessionID).Scan(&next)
+		if errors.Is(err, sql.ErrNoRows) {
+			next = ""
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, next, NowMS(), sessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ClearConversation deletes all messages (and image links) in a conversation,
+// keeping the conversation row itself. This is the group "清空对话" operation.
+func (s *Store) ClearConversation(ctx context.Context, conversationID string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ?`, conversationID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, NowMS(), conversationID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (s *Store) MaxMessageID(ctx context.Context, conversationID string) (int64, error) {
+	var max sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&max)
+	if err != nil {
+		return 0, err
+	}
+	if max.Valid {
+		return max.Int64, nil
+	}
+	return 0, nil
+}
+
+func (s *Store) CountMessages(ctx context.Context, conversationID string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&n)
+	return n, err
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+const messageColumns = `id, session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw`
+
+func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
+	var (
+		v          model.Message
+		senderID   sql.NullInt64
+		platformID sql.NullInt64
+		content    string
+	)
+	err := row.Scan(&v.ID, &v.SessionID, &v.ConversationID, &v.Role, &senderID, &v.SenderName,
+		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if senderID.Valid {
+		id := senderID.Int64
+		v.SenderID = &id
+	}
+	if platformID.Valid {
+		id := platformID.Int64
+		v.PlatformMessageID = &id
+	}
+	if err := json.Unmarshal([]byte(content), &v.Parts); err != nil {
+		return nil, fmt.Errorf("decode message %d parts: %w", v.ID, err)
+	}
+	return &v, nil
+}
+
+// InsertMessageWithImages inserts a message, its image placeholders and links
+// in one transaction. It is idempotent on (session_id, platform_message_id):
+// a duplicate returns the existing message id with inserted=false.
+func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message, assets []model.ImageAsset) (id int64, inserted bool, err error) {
+	now := NowMS()
+	if msg.CreatedAt == 0 {
+		msg.CreatedAt = now
+	}
+	if msg.EventTime == 0 {
+		msg.EventTime = now
+	}
+	content, err := json.Marshal(msg.Parts)
+	if err != nil {
+		return 0, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
+	if msg.PlatformMessageID != nil {
+		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
+			(session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			msg.SessionID, msg.ConversationID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw)
+	} else {
+		res, err = tx.ExecContext(ctx, `INSERT INTO messages
+			(session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
+			VALUES(?,?,?,?,?,?,NULL,?,?,?)`,
+			msg.SessionID, msg.ConversationID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			string(content), msg.EventTime, msg.CreatedAt, msg.Raw)
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("insert message: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		// Duplicate platform message: return the existing row unchanged.
+		var existing int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM messages WHERE session_id = ? AND platform_message_id = ?`,
+			msg.SessionID, *msg.PlatformMessageID).Scan(&existing); err != nil {
+			return 0, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return existing, false, nil
+	}
+	msg.ID, err = res.LastInsertId()
+	if err != nil {
+		return 0, false, err
+	}
+	for _, a := range assets {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO image_assets
+			(id, status, source_url, source_message_id, created_at, updated_at)
+			VALUES(?,?,?,?,?,?)`,
+			a.ID, model.ImagePendingDownload, a.SourceURL, msg.ID, now, now); err != nil {
+			return 0, false, fmt.Errorf("insert image placeholder: %w", err)
+		}
+	}
+	for i, p := range msg.Parts {
+		if p.Type == model.PartImage && p.ImageID != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO message_images(message_id, position, image_id) VALUES(?,?,?)`,
+				msg.ID, i, p.ImageID); err != nil {
+				return 0, false, fmt.Errorf("insert message image: %w", err)
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`, msg.EventTime, now, msg.SessionID); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, now, msg.ConversationID); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return msg.ID, true, nil
+}
+
+func nullableInt64(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func (s *Store) UpdateMessagePlatformID(ctx context.Context, messageID, platformMessageID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET platform_message_id = ? WHERE id = ?`, platformMessageID, messageID)
+	return err
+}
+
+func (s *Store) GetMessage(ctx context.Context, id int64) (*model.Message, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE id = ?`, id)
+	return scanMessage(row)
+}
+
+func (s *Store) GetMessageByPlatformID(ctx context.Context, sessionID string, platformMessageID int64) (*model.Message, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE session_id = ? AND platform_message_id = ?`, sessionID, platformMessageID)
+	return scanMessage(row)
+}
+
+// ListMessagesUpTo returns up to limit messages with id <= maxID, oldest first.
+// limit <= 0 means no explicit cap (callers should pass one).
+func (s *Store) ListMessagesUpTo(ctx context.Context, conversationID string, maxID int64, limit int) ([]model.Message, error) {
+	query := `SELECT ` + messageColumns + ` FROM messages WHERE conversation_id = ? AND id <= ? ORDER BY id DESC`
+	args := []any{conversationID, maxID}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+// ListMessagesByPlatformIDs loads quoted messages in one query.
+func (s *Store) ListMessagesByPlatformIDs(ctx context.Context, sessionID string, ids []int64) (map[int64]model.Message, error) {
+	out := make(map[int64]model.Message)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, sessionID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages WHERE session_id = ? AND platform_message_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		if m.PlatformMessageID != nil {
+			out[*m.PlatformMessageID] = *m
+		}
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+const imageColumns = `id, sha256, phash, dhash, canonical_id, status, local_path, vision_path,
+	source_url, source_message_id, mime, width, height, size_bytes, caption, caption_model,
+	attempts, last_error, created_at, updated_at`
+
+func scanImage(row interface{ Scan(...any) error }) (*model.ImageAsset, error) {
+	var (
+		v              model.ImageAsset
+		sha, canonical sql.NullString
+		ph, dh         sql.NullInt64
+	)
+	err := row.Scan(&v.ID, &sha, &ph, &dh, &canonical, &v.Status, &v.LocalPath, &v.VisionPath,
+		&v.SourceURL, &v.SourceMessageID, &v.MIME, &v.Width, &v.Height, &v.SizeBytes,
+		&v.Caption, &v.CaptionModel, &v.Attempts, &v.LastError, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sha.Valid {
+		v.Sha256 = sha.String
+	}
+	if canonical.Valid {
+		v.CanonicalID = canonical.String
+	}
+	if ph.Valid {
+		v.PHash = uint64(ph.Int64)
+		v.HasHashes = true
+	}
+	if dh.Valid {
+		v.DHash = uint64(dh.Int64)
+	}
+	return &v, nil
+}
+
+func (s *Store) GetImage(ctx context.Context, id string) (*model.ImageAsset, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+imageColumns+` FROM image_assets WHERE id = ?`, id)
+	return scanImage(row)
+}
+
+func (s *Store) GetImageBySHA(ctx context.Context, sha string) (*model.ImageAsset, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+imageColumns+` FROM image_assets WHERE sha256 = ?`, sha)
+	return scanImage(row)
+}
+
+// ClaimImageDownload atomically moves a pending image to downloading.
+func (s *Store) ClaimImageDownload(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'downloading', updated_at = ? WHERE id = ? AND status = 'pending_download'`, NowMS(), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ClaimImageCaption atomically moves a pending-caption image to captioning.
+func (s *Store) ClaimImageCaption(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'captioning', updated_at = ? WHERE id = ? AND status = 'pending_caption'`, NowMS(), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) SetImageDownloaded(ctx context.Context, a *model.ImageAsset) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET
+		sha256 = ?, phash = ?, dhash = ?, status = ?, local_path = ?, vision_path = ?,
+		source_url = ?, mime = ?, width = ?, height = ?, size_bytes = ?, last_error = '', updated_at = ?
+		WHERE id = ?`,
+		a.Sha256, int64(a.PHash), int64(a.DHash), a.Status, a.LocalPath, a.VisionPath,
+		a.SourceURL, a.MIME, a.Width, a.Height, a.SizeBytes, NowMS(), a.ID)
+	return err
+}
+
+func (s *Store) SetImageDuplicate(ctx context.Context, id, canonicalID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'duplicate', canonical_id = ?, local_path = '', vision_path = '', updated_at = ? WHERE id = ?`,
+		canonicalID, NowMS(), id)
+	return err
+}
+
+func (s *Store) SetImageSourceURL(ctx context.Context, id, url string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET source_url = ?, updated_at = ? WHERE id = ?`, url, NowMS(), id)
+	return err
+}
+
+func (s *Store) SetImageCaption(ctx context.Context, id, caption, modelName string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'done', caption = ?, caption_model = ?, last_error = '', updated_at = ? WHERE id = ?`,
+		caption, modelName, NowMS(), id)
+	return err
+}
+
+// RequeueImage makes a failed canonical image eligible for captioning again.
+func (s *Store) RequeueImage(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'pending_caption', attempts = 0, last_error = '', updated_at = ? WHERE id = ? AND status = 'failed'`, NowMS(), id)
+	return err
+}
+
+// RequeueImageCaption resets a captioning image after a retryable failure.
+func (s *Store) RequeueImageCaption(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'pending_caption', updated_at = ? WHERE id = ? AND status = 'captioning'`, NowMS(), id)
+	return err
+}
+
+func (s *Store) SetImageFailed(ctx context.Context, id, reason string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
+		reason, NowMS(), id)
+	return err
+}
+
+func (s *Store) IncrementImageAttempts(ctx context.Context, id string) (int, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE image_assets SET attempts = attempts + 1, updated_at = ? WHERE id = ?`, NowMS(), id); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT attempts FROM image_assets WHERE id = ?`, id).Scan(&n)
+	return n, err
+}
+
+func (s *Store) ListImageIDsByStatus(ctx context.Context, status string, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM image_assets WHERE status = ? ORDER BY created_at LIMIT ?`, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ResetImagesInFlight makes crash-interrupted jobs runnable again.
+func (s *Store) ResetImagesInFlight(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'pending_download', updated_at = ? WHERE status = 'downloading'`, NowMS()); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'pending_caption', updated_at = ? WHERE status = 'captioning'`, NowMS())
+	return err
+}
+
+// ListHashCandidates returns canonical, hashed images created since a
+// timestamp. Near-duplicate detection scans these in Go.
+func (s *Store) ListHashCandidates(ctx context.Context, since int64, limit int) ([]model.ImageAsset, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+imageColumns+` FROM image_assets
+		WHERE canonical_id IS NULL AND phash IS NOT NULL AND status <> 'failed' AND created_at >= ?
+		ORDER BY created_at DESC LIMIT ?`, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ImageAsset
+	for rows.Next() {
+		a, err := scanImage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListImagesByIDs(ctx context.Context, ids []string) (map[string]model.ImageAsset, error) {
+	out := make(map[string]model.ImageAsset)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	// Keep the query simple for personal-scale batches.
+	for _, id := range ids {
+		a, err := s.GetImage(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if a != nil {
+			out[id] = *a
+		}
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------
+
+const taskColumns = `id, session_id, conversation_id, title, instructions, status, result, error, artifacts,
+	created_at, started_at, finished_at, delivered_at, delivery_error`
+
+func scanTask(row interface{ Scan(...any) error }) (*model.Task, error) {
+	var v model.Task
+	var artifacts string
+	err := row.Scan(&v.ID, &v.SessionID, &v.ConversationID, &v.Title, &v.Instructions, &v.Status,
+		&v.Result, &v.Error, &artifacts, &v.CreatedAt, &v.StartedAt, &v.FinishedAt, &v.DeliveredAt, &v.DeliveryError)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if artifacts != "" {
+		_ = json.Unmarshal([]byte(artifacts), &v.Artifacts)
+	}
+	return &v, nil
+}
+
+func (s *Store) CreateTask(ctx context.Context, t *model.Task) error {
+	if t.CreatedAt == 0 {
+		t.CreatedAt = NowMS()
+	}
+	if t.Status == "" {
+		t.Status = model.TaskQueued
+	}
+	if t.Artifacts == nil {
+		t.Artifacts = []string{}
+	}
+	artifacts, _ := json.Marshal(t.Artifacts)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id, session_id, conversation_id, title, instructions, status, artifacts, created_at, started_at)
+		VALUES(?,?,?,?,?,?,?,?,0)`,
+		t.ID, t.SessionID, t.ConversationID, t.Title, t.Instructions, t.Status, string(artifacts), t.CreatedAt)
+	return err
+}
+
+func (s *Store) StartTask(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'running', started_at = ? WHERE id = ?`, NowMS(), id)
+	return err
+}
+
+func (s *Store) FinishTask(ctx context.Context, id, status, result, errText string, artifacts []string) error {
+	if artifacts == nil {
+		artifacts = []string{}
+	}
+	body, _ := json.Marshal(artifacts)
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = ?, result = ?, error = ?, artifacts = ?, finished_at = ? WHERE id = ?`,
+		status, result, errText, string(body), NowMS(), id)
+	return err
+}
+
+func (s *Store) GetTask(ctx context.Context, id string) (*model.Task, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, id)
+	return scanTask(row)
+}
+
+func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListUndeliveredTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks
+		WHERE session_id = ? AND status IN ('succeeded','failed','cancelled','interrupted') AND delivered_at = 0
+		ORDER BY finished_at DESC LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkTaskDelivered(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET delivered_at = ?, delivery_error = '' WHERE id = ?`, NowMS(), id)
+	return err
+}
+
+func (s *Store) SetTaskDeliveryError(ctx context.Context, id, reason string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET delivery_error = ? WHERE id = ?`, reason, id)
+	return err
+}
+
+// MarkRunningTasksInterrupted is called at startup: worker goroutines do not
+// survive a restart, so non-terminal tasks are marked interrupted rather than
+// silently disappearing.
+func (s *Store) MarkRunningTasksInterrupted(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'interrupted', error = 'mebot restarted before the task finished', finished_at = ? WHERE status IN ('queued','running')`, NowMS())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ---------------------------------------------------------------------------
+// Agent runs (debug transcripts)
+// ---------------------------------------------------------------------------
+
+func (s *Store) CreateAgentRun(ctx context.Context, id, sessionID, taskID, kind, modelName string, startedAt int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO agent_runs(id, session_id, task_id, kind, model, transcript, status, started_at)
+		VALUES(?,?,?,?,?,'[]','running',?)`, id, sessionID, taskID, kind, modelName, startedAt)
+	return err
+}
+
+func (s *Store) FinishAgentRun(ctx context.Context, id, status, transcript, errText string, in, out int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_runs SET status = ?, transcript = ?, error = ?, input_tokens = ?, output_tokens = ?, finished_at = ? WHERE id = ?`,
+		status, transcript, errText, in, out, NowMS(), id)
+	return err
+}

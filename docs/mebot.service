@@ -1,0 +1,23 @@
+# Example systemd unit for Mebot (adjust paths and user).
+# Install as ~/.config/systemd/user/mebot.service for a user service:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now mebot.service
+[Unit]
+Description=Mebot QQ bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mebot
+EnvironmentFile=%h/mebot/mebot.env
+ExecStart=%h/mebot/bin/mebot -config %h/mebot/mebot.yaml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+# Mebot is single-account and stores data under ./data.
+# Consider running as a dedicated user/container because worker agents have
+# shell access to the workspace.
+
+[Install]
+WantedBy=default.target

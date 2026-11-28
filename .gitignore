@@ -1,0 +1,25 @@
+# Build output
+/bin/
+/mebot
+/dist/
+
+# Local toolchain and module/build caches
+/.toolchain/
+/.cache/
+/tmp/
+
+# Local reference checkouts (not part of Mebot)
+/ReferenceProject/
+
+# Runtime data (database, media, workspace)
+/data/
+
+# Config with secrets
+/mebot.yaml
+*.local.yaml
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

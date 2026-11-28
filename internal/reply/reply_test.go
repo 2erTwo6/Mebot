@@ -1,0 +1,182 @@
+package reply
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/llm"
+	"github.com/2erTwo6/mebot/internal/model"
+	"github.com/2erTwo6/mebot/internal/onebot"
+	"github.com/2erTwo6/mebot/internal/store"
+)
+
+type fakeSender struct {
+	mu   sync.Mutex
+	msgs [][]onebot.Segment
+	ch   chan []onebot.Segment
+}
+
+func (f *fakeSender) SendGroup(_ context.Context, _ int64, msg []onebot.Segment) (int64, error) {
+	f.mu.Lock()
+	f.msgs = append(f.msgs, msg)
+	f.mu.Unlock()
+	select {
+	case f.ch <- msg:
+	default:
+	}
+	return 555, nil
+}
+
+func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var promptSeen string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 1 {
+			if s, ok := body.Messages[len(body.Messages)-1].Content.(string); ok {
+				promptSeen = s
+			}
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"收到啦"},"finish_reason":"stop"}]}`))
+	}))
+	defer llmSrv.Close()
+
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Groups: config.GroupsConfig{
+			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
+			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+		},
+		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: true}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+	}
+	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
+	engine := New(st, cfg, client, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
+	pm := int64(100)
+	msg := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "小明",
+		PlatformMessageID: &pm,
+		Parts:             []model.Part{{Type: model.PartAt, QQ: 999}, {Type: model.PartText, Text: " 你好"}}}
+	_, _, err = st.InsertMessageWithImages(ctx, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.Submit(model.Trigger{
+		SessionID: s.ID, ConversationID: conv.ID, Reason: model.TriggerMention,
+		TriggerMessageID: 100, SenderID: 42, SenderName: "小明", GroupName: "g", SelfID: 999,
+		At: time.Now(),
+	}, 1, "g")
+
+	select {
+	case msg := <-sender.ch:
+		if len(msg) < 2 || msg[0].Type != "reply" {
+			t.Fatalf("sent = %#v", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reply was not sent")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		max, _ := st.MaxMessageID(ctx, conv.ID)
+		msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 10)
+		if len(msgs) == 2 && msgs[1].Role == "assistant" {
+			if msgs[1].PlainText() != "收到啦" {
+				t.Fatalf("assistant = %q", msgs[1].PlainText())
+			}
+			if promptSeen == "" {
+				t.Fatal("prompt not captured")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("assistant reply not stored")
+}
+
+func TestStripWakePrefix(t *testing.T) {
+	p := &onebot.Parsed{
+		Parts: []model.Part{{Type: model.PartText, Text: "mebot: 在吗"}},
+		Text:  "mebot: 在吗",
+	}
+	if !StripWakePrefix(p, []string{"mebot:"}) {
+		t.Fatal("expected match")
+	}
+	if p.Text != "在吗" {
+		t.Fatalf("text = %q", p.Text)
+	}
+}
+
+func TestGroupTriggerReasons(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
+	pm := int64(777)
+	assistant := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "assistant",
+		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "bot"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, assistant, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Groups: config.GroupsConfig{
+		Triggers: config.TriggerConfig{Mention: true, ReplyToBot: true, Keywords: []string{"关键词"}},
+	}}
+
+	makeParsed := func(parts []model.Part, text string, self int64) *onebot.Parsed {
+		ev := &onebot.Event{SelfID: onebot.Int64(999), MessageID: 1}
+		return &onebot.Parsed{Event: ev, SenderID: 42, Text: text, Parts: parts,
+			Kind: model.ChatGroup, PeerID: 1, MessageID: 1}
+	}
+	// mention
+	p := makeParsed([]model.Part{{Type: model.PartAt, QQ: 999}}, "", 999)
+	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, false); r != model.TriggerMention {
+		t.Fatalf("mention reason = %q", r)
+	}
+	// reply to bot
+	p = makeParsed([]model.Part{{Type: model.PartReply, MessageID: 777}}, "", 999)
+	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, false); r != model.TriggerReplyToBot {
+		t.Fatalf("reply reason = %q", r)
+	}
+	// keyword
+	p = makeParsed([]model.Part{{Type: model.PartText, Text: "这里有关键词"}}, "这里有关键词", 999)
+	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, false); r != model.TriggerKeyword {
+		t.Fatalf("keyword reason = %q", r)
+	}
+	// wake prefix is decided by the caller
+	p = makeParsed([]model.Part{{Type: model.PartText, Text: "在吗"}}, "在吗", 999)
+	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, true); r != model.TriggerWakePrefix {
+		t.Fatalf("wake reason = %q", r)
+	}
+	// self messages never trigger
+	p = makeParsed([]model.Part{{Type: model.PartAt, QQ: 999}}, "", 999)
+	p.SenderID = 999
+	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, false); r != "" {
+		t.Fatalf("self reason = %q", r)
+	}
+}

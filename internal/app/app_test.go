@@ -1,0 +1,292 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/2erTwo6/mebot/internal/agent"
+	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/llm"
+	"github.com/2erTwo6/mebot/internal/media"
+	"github.com/2erTwo6/mebot/internal/onebot"
+	"github.com/2erTwo6/mebot/internal/reply"
+	"github.com/2erTwo6/mebot/internal/store"
+)
+
+func TestGroupMentionEndToEnd(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(fakeLLM(t, "你好呀")))
+	defer llmSrv.Close()
+
+	cfg := &config.Config{
+		OwnerQQ: 42, BotName: "Mebot",
+		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
+		Groups: config.GroupsConfig{
+			Allow:    []int64{123},
+			Triggers: config.TriggerConfig{Mention: true, ReplyToBot: true, IgnoreAtAll: true},
+			Reply:    config.ReplyConfig{Quote: true, Cooldown: 0},
+			Context:  config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+		},
+		LLM: config.LLMConfig{
+			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", SupportsVision: false,
+				Timeout: config.Duration(5 * time.Second)},
+			Private: config.PrivateLLM{
+				Orchestrator: config.Endpoint{BaseURL: llmSrv.URL, Model: "o", Timeout: config.Duration(5 * time.Second)},
+				Worker:       config.Endpoint{BaseURL: llmSrv.URL, Model: "w", Timeout: config.Duration(5 * time.Second)},
+			},
+		},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), MaxParallelTasks: 1, MaxSteps: 2,
+			TaskTimeout: config.Duration(5 * time.Second), ShellTimeout: config.Duration(2 * time.Second),
+			MaxOutputBytes: 4096, MaxTasksPerUser: 5},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ob := onebot.NewServer(cfg.OneBot, nil)
+	groupLLM := llm.New(cfg.LLM.Group, nil)
+	orch := llm.New(cfg.LLM.Private.Orchestrator, nil)
+	worker := llm.New(cfg.LLM.Private.Worker, nil)
+	mp := media.New(st, cfg.Image, t.TempDir(), nil, nil)
+	re := reply.New(st, cfg, groupLLM, ob, nil)
+	am := agent.New(st, cfg, orch, worker, ob, nil)
+	application := New(cfg, nil, st, ob, mp, re, am)
+	mp.Start(ctx)
+	re.Start(ctx)
+	am.Start(ctx)
+	go application.Run(ctx)
+	defer application.Close()
+	defer ob.Close()
+
+	ts := httptest.NewServer(ob.Handler())
+	defer ts.Close()
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/onebot/v11/ws"
+	c, _, err := websocket.DefaultDialer.Dial(url, map[string][]string{
+		"Authorization": {"Bearer tok"},
+		"X-Self-ID":     {"999"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ob.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	event := map[string]any{
+		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+		"message_type": "group", "sub_type": "normal",
+		"group_id": 123, "group_name": "测试群", "user_id": 42, "message_id": 1001,
+		"sender": map[string]any{"user_id": 42, "nickname": "owner"},
+		"message": []any{
+			map[string]any{"type": "at", "data": map[string]any{"qq": "999", "name": "Mebot"}},
+			map[string]any{"type": "text", "data": map[string]any{"text": " 你好"}},
+		},
+	}
+	body, _ := json.Marshal(event)
+	if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, data, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var action struct {
+		Action string `json:"action"`
+		Echo   string `json:"echo"`
+	}
+	if err := json.Unmarshal(data, &action); err != nil {
+		t.Fatal(err)
+	}
+	if action.Action != "send_group_msg" {
+		t.Fatalf("action = %#v (%s)", action, data)
+	}
+	resp, _ := json.Marshal(map[string]any{
+		"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 2002}, "echo": action.Echo,
+	})
+	if err := c.WriteMessage(websocket.TextMessage, resp); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := st.GetSession(ctx, "qq:group:123")
+		if s == nil {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		conv, _ := st.GetActiveConversation(ctx, s.ID)
+		if conv == nil {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		max, _ := st.MaxMessageID(ctx, conv.ID)
+		msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 20)
+		var hasUser, hasAssistant bool
+		for _, m := range msgs {
+			if m.Role == "user" && strings.Contains(m.PlainText(), "你好") {
+				hasUser = true
+			}
+			if m.Role == "assistant" && m.PlainText() == "你好呀" {
+				hasAssistant = true
+			}
+		}
+		if hasUser && hasAssistant {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected stored user and assistant messages")
+}
+
+func fakeLLM(t *testing.T, text string) func(w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + text + `"},"finish_reason":"stop"}]}`))
+	}
+}
+
+func TestPrivateNewConversationAndReply(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	llmSrv := httptest.NewServer(http.HandlerFunc(fakeLLM(t, "好的，收到")))
+	defer llmSrv.Close()
+
+	cfg := &config.Config{
+		OwnerQQ: 42, BotName: "Mebot",
+		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100}},
+		LLM: config.LLMConfig{
+			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
+			Private: config.PrivateLLM{
+				Orchestrator: config.Endpoint{BaseURL: llmSrv.URL, Model: "o", Timeout: config.Duration(5 * time.Second)},
+				Worker:       config.Endpoint{BaseURL: llmSrv.URL, Model: "w", Timeout: config.Duration(5 * time.Second)},
+			},
+		},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), MaxParallelTasks: 1, MaxSteps: 2,
+			TaskTimeout: config.Duration(5 * time.Second), ShellTimeout: config.Duration(2 * time.Second),
+			MaxOutputBytes: 4096, MaxTasksPerUser: 5},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ob := onebot.NewServer(cfg.OneBot, nil)
+	mp := media.New(st, cfg.Image, t.TempDir(), nil, nil)
+	re := reply.New(st, cfg, llm.New(cfg.LLM.Group, nil), ob, nil)
+	am := agent.New(st, cfg, llm.New(cfg.LLM.Private.Orchestrator, nil), llm.New(cfg.LLM.Private.Worker, nil), ob, nil)
+	application := New(cfg, nil, st, ob, mp, re, am)
+	mp.Start(ctx)
+	re.Start(ctx)
+	am.Start(ctx)
+	go application.Run(ctx)
+	defer application.Close()
+	defer ob.Close()
+	ts := httptest.NewServer(ob.Handler())
+	defer ts.Close()
+	c := dialWS(t, ts, "tok", "999")
+	defer c.Close()
+
+	sendEvent := func(ev map[string]any) {
+		body, _ := json.Marshal(ev)
+		if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readAction := func() string {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var action struct {
+			Action string `json:"action"`
+			Echo   string `json:"echo"`
+		}
+		if err := json.Unmarshal(data, &action); err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := json.Marshal(map[string]any{
+			"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 3001}, "echo": action.Echo,
+		})
+		if err := c.WriteMessage(websocket.TextMessage, resp); err != nil {
+			t.Fatal(err)
+		}
+		return action.Action
+	}
+
+	sendEvent(map[string]any{
+		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 10,
+		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
+		"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "/new 测试对话"}}},
+	})
+	if action := readAction(); action != "send_private_msg" {
+		t.Fatalf("action = %s", action)
+	}
+	// Let the control turn finish creating the conversation.
+	time.Sleep(100 * time.Millisecond)
+	sendEvent(map[string]any{
+		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 11,
+		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
+		"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "你好"}}},
+	})
+	if action := readAction(); action != "send_private_msg" {
+		t.Fatalf("action = %s", action)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sess, _ := st.GetSession(ctx, "qq:private:42")
+		if sess != nil {
+			convs, _ := st.ListConversations(ctx, sess.ID)
+			if len(convs) == 1 {
+				max, _ := st.MaxMessageID(ctx, convs[0].ID)
+				msgs, _ := st.ListMessagesUpTo(ctx, convs[0].ID, max, 10)
+				var user, assistant bool
+				for _, m := range msgs {
+					if m.Role == "user" && m.PlainText() == "你好" {
+						user = true
+					}
+					if m.Role == "assistant" && m.PlainText() == "好的，收到" {
+						assistant = true
+					}
+				}
+				if user && assistant {
+					return
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("private conversation was not stored correctly")
+}
+
+func dialWS(t *testing.T, ts *httptest.Server, token, selfID string) *websocket.Conn {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/onebot/v11/ws"
+	c, _, err := websocket.DefaultDialer.Dial(url, map[string][]string{
+		"Authorization": {"Bearer " + token},
+		"X-Self-ID":     {selfID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}

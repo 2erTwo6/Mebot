@@ -1,0 +1,69 @@
+package onebot
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/2erTwo6/mebot/internal/model"
+)
+
+func TestParseGroupEvent(t *testing.T) {
+	raw := []byte(`{
+		"time": 1700000000,
+		"self_id": 999,
+		"post_type": "message",
+		"message_type": "group",
+		"sub_type": "normal",
+		"group_id": 123456,
+		"group_name": "测试群",
+		"user_id": 42,
+		"message_id": -12345,
+		"sender": {"user_id": 42, "nickname": "小明", "card": "小明同学", "role": "member"},
+		"message": [
+			{"type": "at", "data": {"qq": "999", "name": "Mebot"}},
+			{"type": "text", "data": {"text": " 你好"}},
+			{"type": "image", "data": {"url": "https://example.com/a.jpg", "file": "a.jpg"}},
+			{"type": "reply", "data": {"id": "888"}},
+			{"type": "face", "data": {"id": "14"}}
+		],
+		"raw_message": "[CQ:at,qq=999] 你好"
+	}`)
+	var ev Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatal(err)
+	}
+	ev.Raw = raw
+	p, err := Parse(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind != model.ChatGroup || p.PeerID != 123456 || p.SenderID != 42 {
+		t.Fatalf("parsed = %#v", p)
+	}
+	if p.SenderName != "小明同学" || p.GroupName != "测试群" || p.MessageID != -12345 {
+		t.Fatalf("metadata = %#v", p)
+	}
+	if !p.HasAtSelf() {
+		t.Fatal("expected at-self")
+	}
+	if p.QuoteID() != 888 {
+		t.Fatalf("quote = %d", p.QuoteID())
+	}
+	if len(p.Images) != 1 || p.Images[0].URL != "https://example.com/a.jpg" {
+		t.Fatalf("images = %#v", p.Images)
+	}
+	if len(p.Parts) != 5 || p.Parts[1].Type != model.PartText {
+		t.Fatalf("parts = %#v", p.Parts)
+	}
+	if p.Text != "你好" {
+		t.Fatalf("text = %q", p.Text)
+	}
+}
+
+func TestParseRejectsCQStringMessage(t *testing.T) {
+	raw := []byte(`{"post_type":"message","message_type":"group","group_id":1,"user_id":2,"self_id":3,"message":"hello"}`)
+	var ev Event
+	if err := json.Unmarshal(raw, &ev); err == nil {
+		t.Fatal("expected array message requirement to reject a string")
+	}
+}
