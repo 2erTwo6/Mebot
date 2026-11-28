@@ -183,6 +183,7 @@ type AgentConfig struct {
 	// MaxParallelTasks is also the number of worker slots; dispatch fails
 	// while all of them are busy.
 	MaxParallelTasks     int      `yaml:"max_parallel_tasks"`
+	FrontdeskSteps       int      `yaml:"frontdesk_steps"`
 	MaxSteps             int      `yaml:"max_steps"`
 	TaskTimeout          Duration `yaml:"task_timeout"`
 	AskTimeout           Duration `yaml:"ask_timeout"`
@@ -363,10 +364,11 @@ func defaults() *Config {
 			Outbox:               "./data/outbox",
 			OutboxMount:          "/outbox",
 			MaxParallelTasks:     5,
-			MaxSteps:             40,
+			FrontdeskSteps:       100,
+			MaxSteps:             500,
 			TaskTimeout:          Duration(30 * time.Minute),
 			AskTimeout:           Duration(30 * time.Minute),
-			RevokeSteps:          8,
+			RevokeSteps:          500,
 			FrontdeskBashTimeout: Duration(120 * time.Second),
 			MaxOutputBytes:       32768,
 			MaxFileBytes:         20 << 20,
@@ -457,8 +459,11 @@ func (c *Config) Validate() error {
 	if c.Agent.MaxParallelTasks <= 0 {
 		c.Agent.MaxParallelTasks = 5
 	}
+	if c.Agent.FrontdeskSteps <= 0 {
+		c.Agent.FrontdeskSteps = 100
+	}
 	if c.Agent.MaxSteps <= 0 {
-		c.Agent.MaxSteps = 40
+		c.Agent.MaxSteps = 500
 	}
 	if c.Agent.TaskTimeout <= 0 {
 		c.Agent.TaskTimeout = Duration(30 * time.Minute)
@@ -467,7 +472,7 @@ func (c *Config) Validate() error {
 		c.Agent.AskTimeout = Duration(30 * time.Minute)
 	}
 	if c.Agent.RevokeSteps <= 0 {
-		c.Agent.RevokeSteps = 8
+		c.Agent.RevokeSteps = 500
 	}
 	if c.Agent.FrontdeskBashTimeout <= 0 {
 		c.Agent.FrontdeskBashTimeout = Duration(120 * time.Second)

@@ -60,7 +60,7 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 
 1. 前台调 `dispatch(title, prompt)`。
 2. Manager 检查槽位，写 `tasks`（running），启动 goroutine。
-3. worker 上下文只有「系统提示 + 任务提示词」，工具循环最多 `agent.max_steps` 步。
+3. worker 上下文只有「系统提示 + 任务提示词」，工具循环最多 `agent.max_steps` 步（默认 500）。
 4. 结束时写 `result` / `error` / `artifacts` / transcript，槽位释放。
 5. 给前台发 `[系统通知] [任务结束] ...`，前台决定回复或 `send_file`。
 
@@ -100,10 +100,11 @@ agent:
   outbox: ./data/outbox
   outbox_mount: /outbox
   max_parallel_tasks: 5
-  max_steps: 40
+  frontdesk_steps: 100
+  max_steps: 500
   task_timeout: 30m
   ask_timeout: 30m
-  revoke_steps: 8
+  revoke_steps: 500
   frontdesk_bash_timeout: 120s
   max_output_bytes: 32768
   max_file_bytes: 20971520

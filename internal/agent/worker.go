@@ -41,6 +41,9 @@ func workerSystem(workspace, title string) string {
 // runWorker drives one LLM tool loop. stopOnRevoke makes it return as soon as
 // a revoke request is observed (between steps, never mid tool call).
 func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Message, maxSteps int, stopOnRevoke bool) (string, []llm.Message, llm.Usage, error) {
+	if maxSteps <= 0 {
+		maxSteps = 1
+	}
 	tools, handlers := m.workerTools(tr)
 	var usage llm.Usage
 	last := ""

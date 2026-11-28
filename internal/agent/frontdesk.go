@@ -77,8 +77,12 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 		return "", fmt.Errorf("frontdesk model is not configured")
 	}
 	tools := m.frontdeskTools(session)
+	steps := m.cfg.Agent.FrontdeskSteps
+	if steps <= 0 {
+		steps = 100
+	}
 	var lastText string
-	for step := 0; step < 10; step++ {
+	for step := 0; step < steps; step++ {
 		resp, err := m.frontdesk.Complete(ctx, llm.Request{Messages: messages, Tools: tools})
 		if err != nil {
 			return "", err
@@ -105,7 +109,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			messages = append(messages, llm.ToolResult(call.ID, truncate(result, 8000)))
 		}
 	}
-	m.log.Warn("frontdesk exhausted tool steps with empty text", "steps", 10)
+	m.log.Warn("frontdesk exhausted tool steps", "steps", steps)
 	return lastText, nil
 }
 
