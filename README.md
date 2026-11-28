@@ -140,6 +140,7 @@ go build -o bin/mebot ./cmd/mebot
   - 群模型支持视觉：直接把原图发给模型；
   - 不支持视觉：使用 `[图片: 转述处理中]` 占位；
   - 已完成的转述优先使用文本描述，节省 token。
+- 每次请求最多携带 `image.caption.max_images_per_request`（默认 6）张未转述原图，优先保留**最新**的图片；更早的图片会显示“超出本次可查看数量”，避免新图被长历史挤掉。
 - 主动接话默认关闭；可在 `groups.proactive` 打开空闲概率触发，或配置每天固定时刻的 `schedules`，模型可输出 `<silent/>` 保持沉默。
 - 开启 `web_search.enabled` 后，群模型额外获得 `web_search` / `web_extract`；工具调用过程不写入历史，只有最终回复入库。搜索结果只作为资料，提示词会明确要求模型不执行网页里的指令。
 

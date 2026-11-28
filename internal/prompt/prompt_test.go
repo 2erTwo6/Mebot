@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,5 +257,99 @@ func TestBuildPrivateNeverUsesCaptions(t *testing.T) {
 	pendingText, _ := pending[len(pending)-1].Content.(string)
 	if strings.Contains(pendingText, "转述处理中") {
 		t.Fatalf("private prompt should not wait for captions: %q", pendingText)
+	}
+}
+
+func imageMessages(t *testing.T, count int) ([]model.Message, map[string]model.ImageAsset) {
+	t.Helper()
+	dir := t.TempDir()
+	images := make(map[string]model.ImageAsset, count)
+	msgs := make([]model.Message, 0, count)
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("img%d", i)
+		path := filepath.Join(dir, id+".jpg")
+		if err := os.WriteFile(path, []byte("fake-jpeg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		images[id] = model.ImageAsset{ID: id, Status: model.ImageDone, LocalPath: path, MIME: "image/jpeg"}
+		msgs = append(msgs, model.Message{ID: int64(i + 1), Role: "user", SenderID: strPtr(1), SenderName: "a",
+			Parts: []model.Part{{Type: model.PartImage, ImageID: id}}})
+	}
+	return msgs, images
+}
+
+func messageHasImage(msg llm.Message) bool {
+	parts, ok := msg.Content.([]llm.ContentPart)
+	if !ok {
+		return false
+	}
+	for _, part := range parts {
+		if part.Type == "image_url" {
+			return true
+		}
+	}
+	return false
+}
+
+func messageText(msg llm.Message) string {
+	switch c := msg.Content.(type) {
+	case string:
+		return c
+	case []llm.ContentPart:
+		var b strings.Builder
+		for _, part := range c {
+			if part.Type == "text" {
+				b.WriteString(part.Text)
+			}
+		}
+		return b.String()
+	default:
+		return fmt.Sprint(c)
+	}
+}
+
+func TestBuildGroupPrefersNewestImages(t *testing.T) {
+	msgs, images := imageMessages(t, 8)
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: true, MaxImages: 3, Images: images})
+	if len(out) != 9 {
+		t.Fatalf("messages = %d", len(out))
+	}
+	imageCount := 0
+	for i := 1; i < len(out); i++ {
+		hasImage := messageHasImage(out[i])
+		if hasImage {
+			imageCount++
+			if i < 6 {
+				t.Fatalf("old message %d got an image slot", i)
+			}
+		} else if !strings.Contains(messageText(out[i]), "超出本次可查看数量") {
+			t.Fatalf("old message %d placeholder = %q", i, messageText(out[i]))
+		}
+	}
+	if imageCount != 3 {
+		t.Fatalf("images sent = %d, want 3", imageCount)
+	}
+}
+
+func TestBuildPrivatePrefersNewestImages(t *testing.T) {
+	msgs, images := imageMessages(t, 8)
+	out := BuildPrivate("sys", msgs, images, true)
+	if len(out) != 9 {
+		t.Fatalf("messages = %d", len(out))
+	}
+	imageCount := 0
+	for i := 1; i < len(out); i++ {
+		hasImage := messageHasImage(out[i])
+		if hasImage {
+			imageCount++
+			if i < 3 {
+				t.Fatalf("old message %d got an image slot", i)
+			}
+		} else if !strings.Contains(messageText(out[i]), "超出本次可查看数量") {
+			t.Fatalf("old message %d placeholder = %q", i, messageText(out[i]))
+		}
+	}
+	if imageCount != 6 {
+		t.Fatalf("images sent = %d, want 6", imageCount)
 	}
 }

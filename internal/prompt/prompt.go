@@ -63,6 +63,7 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 	}
 
 	out := []llm.Message{llm.SystemText(system)}
+	allowedImages := recentImageBudget(messages, opts.Images, opts.SupportsVision, opts.AllowRemoteImage, opts.MaxImages, true)
 	imagesUsed := 0
 	for _, m := range messages {
 		role := m.Role
@@ -95,7 +96,7 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 			case model.PartFile:
 				text.WriteString(fileText(p))
 			case model.PartImage:
-				caption, imageURL, ok := resolveImage(p.ImageID, opts, &imagesUsed)
+				caption, imageURL, ok := resolveImage(p.ImageID, opts, &imagesUsed, allowedImages)
 				if caption != "" {
 					text.WriteString(caption)
 				}
@@ -181,17 +182,13 @@ func quoteText(messageID int64, quotes map[int64]model.Message) string {
 }
 
 // resolveImage applies the caption-first / original-image fallback rules.
-// It returns a text rendering and, when the model supports vision, an image
-// data URL or remote URL.
-func resolveImage(id string, opts GroupOptions, used *int) (caption string, imageURL string, appended bool) {
-	a, ok := opts.Images[id]
+// allowed holds the newest image parts that may consume the per-request image
+// slots; older raw images become a "too many images" placeholder instead of
+// hiding the image the user just sent.
+func resolveImage(id string, opts GroupOptions, used *int, allowed map[string]bool) (caption string, imageURL string, appended bool) {
+	a, ok := lookupImageAsset(opts.Images, id)
 	if !ok {
 		return "", "", false
-	}
-	if a.CanonicalID != "" {
-		if canonical, found := opts.Images[a.CanonicalID]; found {
-			a = canonical
-		}
 	}
 	if a.Status == model.ImageDone {
 		if strings.TrimSpace(a.Caption) != "" {
@@ -216,12 +213,21 @@ func resolveImage(id string, opts GroupOptions, used *int) (caption string, imag
 			return "[图片: 加载中]", "", false
 		}
 	}
-	if *used >= opts.MaxImages {
-		return "[图片: 超出本次可查看数量]", "", false
-	}
 	path := a.VisionPath
 	if path == "" {
 		path = a.LocalPath
+	}
+	if path == "" && !(opts.AllowRemoteImage && a.SourceURL != "") {
+		if a.Status == model.ImageFailed {
+			return "[图片: 转述失败]", "", false
+		}
+		return "[图片: 加载中]", "", false
+	}
+	if allowed != nil && !allowed[id] {
+		return "[图片: 超出本次可查看数量]", "", false
+	}
+	if *used >= opts.MaxImages {
+		return "[图片: 超出本次可查看数量]", "", false
 	}
 	if path != "" {
 		data, err := os.ReadFile(path)
@@ -239,6 +245,59 @@ func resolveImage(id string, opts GroupOptions, used *int) (caption string, imag
 		return "[图片: 转述失败]", "", false
 	}
 	return "[图片: 加载中]", "", false
+}
+
+const maxPrivateImages = 6
+
+// recentImageBudget reserves the newest raw-image slots first, so a long
+// history cannot crowd out the image the user just posted.
+func recentImageBudget(messages []model.Message, images map[string]model.ImageAsset, supportsVision, allowRemote bool, max int, useCaptions bool) map[string]bool {
+	allowed := make(map[string]bool)
+	if !supportsVision || max <= 0 {
+		return allowed
+	}
+	count := 0
+	for i := len(messages) - 1; i >= 0 && count < max; i-- {
+		for j := len(messages[i].Parts) - 1; j >= 0; j-- {
+			p := messages[i].Parts[j]
+			if p.Type != model.PartImage || p.ImageID == "" || allowed[p.ImageID] {
+				continue
+			}
+			a, ok := lookupImageAsset(images, p.ImageID)
+			if !ok || !imageNeedsRaw(a, supportsVision, allowRemote, useCaptions) {
+				continue
+			}
+			allowed[p.ImageID] = true
+			count++
+		}
+	}
+	return allowed
+}
+
+func imageNeedsRaw(a model.ImageAsset, supportsVision, allowRemote, useCaptions bool) bool {
+	if !supportsVision {
+		return false
+	}
+	if useCaptions && a.Status == model.ImageDone && strings.TrimSpace(a.Caption) != "" {
+		return false
+	}
+	if a.VisionPath != "" || a.LocalPath != "" {
+		return true
+	}
+	return allowRemote && a.SourceURL != ""
+}
+
+func lookupImageAsset(images map[string]model.ImageAsset, id string) (model.ImageAsset, bool) {
+	a, ok := images[id]
+	if !ok {
+		return a, false
+	}
+	if a.CanonicalID != "" {
+		if canonical, found := images[a.CanonicalID]; found {
+			a = canonical
+		}
+	}
+	return a, true
 }
 
 func normalizeContent(parts []llm.ContentPart) any {
@@ -315,6 +374,7 @@ func derefInt64(v *int64) int64 {
 // used, with a placeholder as the last resort.
 func BuildPrivate(system string, messages []model.Message, images map[string]model.ImageAsset, supportsVision bool) []llm.Message {
 	out := []llm.Message{llm.SystemText(system)}
+	allowedImages := recentImageBudget(messages, images, supportsVision, false, maxPrivateImages, false)
 	imagesUsed := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
@@ -338,7 +398,7 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 					text.WriteString(rendered)
 				}
 				if imageURL != "" {
-					if imagesUsed >= 6 {
+					if !allowedImages[p.ImageID] || imagesUsed >= maxPrivateImages {
 						text.WriteString("[图片: 超出本次可查看数量]")
 					} else {
 						imagesUsed++
