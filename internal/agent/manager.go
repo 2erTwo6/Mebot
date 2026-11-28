@@ -58,6 +58,7 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*sessionWorker
+	closed   bool
 
 	taskCh  chan string
 	taskMu  sync.Mutex
@@ -93,6 +94,13 @@ func (m *Manager) Start(parent context.Context) {
 
 // Close cancels running tasks and waits for all goroutines.
 func (m *Manager) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	m.mu.Unlock()
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -110,12 +118,18 @@ func (m *Manager) SubmitUser(session *model.Session, conversation *model.Convers
 		return
 	}
 	w := m.ensureWorker(session.ID)
+	if w == nil {
+		return
+	}
 	m.enqueue(w, turn{kind: turnUser, messageID: msg.ID, conversationID: conversation.ID})
 }
 
 // SubmitControl enqueues a control operation in the session's turn order.
 func (m *Manager) SubmitControl(sessionID, conversationID string, fn func(context.Context) error) {
 	w := m.ensureWorker(sessionID)
+	if w == nil {
+		return
+	}
 	m.enqueue(w, turn{kind: turnControl, conversationID: conversationID, control: fn})
 }
 
@@ -123,6 +137,9 @@ func (m *Manager) SubmitControl(sessionID, conversationID string, fn func(contex
 // session. Calls are coalesced while a delivery is already queued.
 func (m *Manager) SubmitDelivery(sessionID string) {
 	w := m.ensureWorker(sessionID)
+	if w == nil {
+		return
+	}
 	w.mu.Lock()
 	if w.deliveryPending {
 		w.mu.Unlock()
@@ -318,6 +335,9 @@ func (m *Manager) runTask(id string) {
 func (m *Manager) ensureWorker(sessionID string) *sessionWorker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
 	if w, ok := m.sessions[sessionID]; ok {
 		return w
 	}

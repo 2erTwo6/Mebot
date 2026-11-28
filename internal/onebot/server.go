@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,7 +41,7 @@ type Server struct {
 type wsConn struct {
 	ws      *websocket.Conn
 	writeMu sync.Mutex
-	selfID  int64
+	selfID  atomic.Int64
 }
 
 // NewServer creates a reverse WS server. Start it by registering Handler on an
@@ -83,7 +84,8 @@ func (s *Server) Handler() http.Handler {
 			s.log.Warn("websocket upgrade failed", "err", err)
 			return
 		}
-		c := &wsConn{ws: conn, selfID: selfID}
+		c := &wsConn{ws: conn}
+		c.selfID.Store(selfID)
 		conn.SetReadLimit(s.cfg.ReadLimit)
 		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		conn.SetPongHandler(func(string) error {
@@ -141,7 +143,7 @@ func (s *Server) attach(c *wsConn) {
 	if old != nil {
 		_ = old.ws.Close()
 	}
-	s.log.Info("onebot connected", "self_id", c.selfID, "remote", c.ws.RemoteAddr().String())
+	s.log.Info("onebot connected", "self_id", c.selfID.Load(), "remote", c.ws.RemoteAddr().String())
 }
 
 func (s *Server) readLoop(c *wsConn) {
@@ -174,10 +176,10 @@ func (s *Server) readLoop(c *wsConn) {
 		}
 		ev.Raw = append([]byte(nil), data...)
 		if ev.SelfID == 0 {
-			ev.SelfID = Int64(c.selfID)
+			ev.SelfID = Int64(c.selfID.Load())
 		}
 		if ev.SelfID != 0 {
-			c.selfID = int64(ev.SelfID)
+			c.selfID.Store(int64(ev.SelfID))
 		}
 		select {
 		case s.events <- &ev:
@@ -195,7 +197,7 @@ func (s *Server) detach(c *wsConn) {
 		s.failPendingLocked("connection closed")
 	}
 	s.mu.Unlock()
-	s.log.Info("onebot disconnected", "self_id", c.selfID, "active", active)
+	s.log.Info("onebot disconnected", "self_id", c.selfID.Load(), "active", active)
 }
 
 func (s *Server) failPendingLocked(reason string) {
@@ -360,7 +362,7 @@ func (s *Server) SelfID() int64 {
 	if s.conn == nil {
 		return 0
 	}
-	return s.conn.selfID
+	return s.conn.selfID.Load()
 }
 
 // Close shuts down the protocol endpoint.

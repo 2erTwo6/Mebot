@@ -15,7 +15,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 
 ### 1. 准备 Go
 
-需要 Go 1.27+（模块声明为 1.27.4）。如果系统没有 Go，可以把官方工具链解压到仓库内：
+需要 Go 1.27.4+（以 `go.mod` 为准）。如果系统没有 Go，可以把官方工具链解压到仓库内：
 
 ```bash
 mkdir -p .toolchain
@@ -59,14 +59,16 @@ Mebot 是 WS 服务端，SnowLuma 连入。这样 Mebot 重启后 SnowLuma 会�
 ### 4. 运行
 
 ```bash
-make build
+./scripts/build.sh
 ./bin/mebot -config mebot.yaml
 ```
 
-或：
+没有 `make` 也可以直接：
 
 ```bash
-go run ./cmd/mebot -config mebot.yaml
+export PATH="$PWD/.toolchain/go/bin:$PATH"
+go build -o bin/mebot ./cmd/mebot
+./bin/mebot -config mebot.yaml
 ```
 
 健康检查：`curl http://127.0.0.1:6700/healthz`。
@@ -220,7 +222,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 go vet ./...
 go test ./...
 go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
-make build
+./scripts/build.sh
 ```
 
 测试使用 `httptest` 模拟 OneBot / LLM / 图片服务器，不需要真实 QQ 或模型：

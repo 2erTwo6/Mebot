@@ -236,6 +236,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	}
 	w.mu.Lock()
 	conversationID := w.conversationID
+	groupName := w.groupName
 	w.mu.Unlock()
 	if conversationID == "" {
 		return
@@ -259,7 +260,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	}
 	promptMessages := prompt.BuildGroup(messages, prompt.GroupOptions{
 		BotName:        w.engine.cfg.BotName,
-		GroupName:      w.groupName,
+		GroupName:      groupName,
 		GroupID:        w.groupID,
 		SelfID:         t.SelfID,
 		Now:            time.Now(),
@@ -284,7 +285,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if text == "" {
 		return
 	}
-	if !w.send(text, t) {
+	if !w.send(text, t, conversationID) {
 		return
 	}
 	w.mu.Lock()
@@ -292,7 +293,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	w.mu.Unlock()
 }
 
-func (w *groupWorker) send(text string, t *model.Trigger) bool {
+func (w *groupWorker) send(text string, t *model.Trigger, conversationID string) bool {
 	parts := []string{text}
 	if len(text) > 3500 {
 		parts = splitText(text, 3500)
@@ -319,7 +320,7 @@ func (w *groupWorker) send(text string, t *model.Trigger) bool {
 		}
 		msg := &model.Message{
 			SessionID:         w.sessionID,
-			ConversationID:    w.conversationID,
+			ConversationID:    conversationID,
 			Role:              "assistant",
 			SenderName:        w.engine.cfg.BotName,
 			Parts:             []model.Part{{Type: model.PartText, Text: part}},
