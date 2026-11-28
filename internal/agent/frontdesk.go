@@ -72,20 +72,23 @@ func (m *Manager) taskSummary(sessionID string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, messages []llm.Message) (string, error) {
+func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, messages []llm.Message) (string, string, error) {
 	if m.frontdesk == nil {
-		return "", fmt.Errorf("frontdesk model is not configured")
+		return "", "", fmt.Errorf("frontdesk model is not configured")
 	}
 	tools := m.frontdeskTools(session)
 	steps := m.cfg.Agent.FrontdeskSteps
-	var lastText string
+	var lastText, lastReasoning string
 	for step := 0; steps <= 0 || step < steps; step++ {
 		resp, err := m.frontdesk.Complete(ctx, llm.Request{Messages: messages, Tools: tools})
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if strings.TrimSpace(resp.Content) != "" {
 			lastText = resp.Content
+		}
+		if strings.TrimSpace(resp.ReasoningContent) != "" {
+			lastReasoning = resp.ReasoningContent
 		}
 		messages = append(messages, llm.Message{
 			Role:             "assistant",
@@ -97,7 +100,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			if strings.TrimSpace(resp.Content) == "" {
 				m.log.Warn("frontdesk returned empty content", "finish_reason", resp.FinishReason)
 			}
-			return resp.Content, nil
+			return resp.Content, resp.ReasoningContent, nil
 		}
 		for _, call := range resp.ToolCalls {
 			result, err := m.execFrontdeskTool(ctx, session, call)
@@ -107,7 +110,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			messages = append(messages, llm.ToolResult(call.ID, truncate(result, 8000)))
 		}
 	}
-	return lastText, nil
+	return lastText, lastReasoning, nil
 }
 
 func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session, call llm.ToolCall) (string, error) {

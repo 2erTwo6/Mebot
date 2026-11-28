@@ -83,6 +83,9 @@ type Message struct {
 	EventTime         int64
 	CreatedAt         int64
 	Raw               string
+	// Reasoning is the assistant turn's chain of thought. It is persisted for
+	// private chat only and echoed back to reasoning models on later requests.
+	Reasoning string
 }
 
 // PlainText returns a compact text rendering used for keyword matching,

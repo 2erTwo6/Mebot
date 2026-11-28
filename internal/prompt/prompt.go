@@ -318,6 +318,9 @@ func EstimateMessage(m llm.Message) int {
 	if len(m.ToolCalls) > 0 {
 		n += 20 * len(m.ToolCalls)
 	}
+	if m.ReasoningContent != "" {
+		n += EstimateText(m.ReasoningContent)
+	}
 	return n
 }
 
@@ -380,7 +383,7 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 	imagesUsed := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
-			out = append(out, llm.AssistantText(m.PlainText()))
+			out = append(out, llm.Message{Role: "assistant", Content: m.PlainText(), ReasoningContent: m.Reasoning})
 			continue
 		}
 		parts := make([]llm.ContentPart, 0, 2)

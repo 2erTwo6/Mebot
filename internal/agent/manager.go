@@ -456,17 +456,18 @@ func (w *sessionWorker) handleUser(t turn) {
 	}
 	system := m.frontdeskSystem(w.sessionID)
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
-	text, err := m.runFrontdesk(ctx, session, messages)
+	text, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err == nil && strings.TrimSpace(text) == "" {
 		m.log.Warn("empty frontdesk reply; sending fallback", "session", w.sessionID)
 		text = "我在，但这次没生成回复。你再说一次？"
+		reasoning = ""
 	}
 	if err != nil {
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "err", err)
 		_, _ = m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text("处理失败：" + shortErr(err))})
 		return
 	}
-	m.sendReply(ctx, w.sessionID, session.PeerID, text)
+	m.sendReply(ctx, w.sessionID, session.PeerID, text, reasoning)
 }
 
 func (w *sessionWorker) handleNotice(text string) {
@@ -484,17 +485,17 @@ func (w *sessionWorker) handleNotice(text string) {
 	system := m.frontdeskSystem(w.sessionID)
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
 	messages = append(messages, llm.UserText("[系统通知]\n"+text))
-	out, err := m.runFrontdesk(ctx, session, messages)
+	out, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
 		m.log.Error("frontdesk notice failed", "session", w.sessionID, "err", err)
 		return
 	}
-	m.sendReply(ctx, w.sessionID, session.PeerID, out)
+	m.sendReply(ctx, w.sessionID, session.PeerID, out, reasoning)
 }
 
 // sendReply sends the frontdesk's answer and records it as one assistant
 // message so the next turn sees it.
-func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64, text string) {
+func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64, text, reasoning string) {
 	text = strings.TrimSpace(text)
 	if text == "" || peerID == 0 {
 		return
@@ -512,6 +513,7 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 		Parts:      []model.Part{{Type: model.PartText, Text: text}},
 		CreatedAt:  store.NowMS(),
 		EventTime:  store.NowMS(),
+		Reasoning:  reasoning,
 	}
 	if _, _, err := m.store.InsertMessageWithImages(ctx, msg, nil); err != nil {
 		m.log.Error("store private reply", "err", err)

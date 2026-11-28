@@ -107,3 +107,17 @@ func TestBuildPrivateRendersFilePath(t *testing.T) {
 		t.Fatalf("file path not rendered: %q", text)
 	}
 }
+
+func TestBuildPrivateKeepsAssistantReasoning(t *testing.T) {
+	msgs := []model.Message{
+		{Role: "user", Parts: []model.Part{{Type: model.PartText, Text: "问题"}}},
+		{Role: "assistant", Reasoning: "之前的思考", Parts: []model.Part{{Type: model.PartText, Text: "答案"}}},
+	}
+	out := BuildPrivate("sys", msgs, nil, false, 0)
+	if len(out) != 3 {
+		t.Fatalf("messages = %#v", out)
+	}
+	if out[2].ReasoningContent != "之前的思考" {
+		t.Fatalf("reasoning = %q", out[2].ReasoningContent)
+	}
+}

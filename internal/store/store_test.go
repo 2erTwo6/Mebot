@@ -146,3 +146,24 @@ func TestImageAssetsAndLinks(t *testing.T) {
 		t.Fatalf("img=%#v", img)
 	}
 }
+
+func TestMessageReasoningRoundTrip(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	msg := &model.Message{
+		SessionID: s.ID, Role: "assistant", SenderName: "bot", Reasoning: "先看文件再回答",
+		Parts: []model.Part{{Type: model.PartText, Text: "答案是 42"}},
+	}
+	id, _, err := st.InsertMessageWithImages(ctx, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetMessage(ctx, id)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Reasoning != "先看文件再回答" {
+		t.Fatalf("reasoning = %q", got.Reasoning)
+	}
+}

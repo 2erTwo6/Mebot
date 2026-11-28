@@ -53,6 +53,8 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 
 模型返回的 `reasoning_content` 会随 assistant 消息原样回传，保证工具循环内推理模型的上下文连续；它也会写进 agent_runs 的 transcript，撤回恢复时可以续用。
 
+私聊还会把每一轮前台回复的思维内容写进 `messages.reasoning`，之后每一轮请求都把历史里 assistant 的 `reasoning_content` 一起带上（群聊不存也不回传）。token 预算会把 reasoning 计入估算。
+
 worker 系统提示要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
 补进通知里。
 

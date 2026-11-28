@@ -286,7 +286,7 @@ func (s *Store) CountMessages(ctx context.Context, sessionID string) (int64, err
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw`
+const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
@@ -296,7 +296,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 		content    string
 	)
 	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName,
-		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw)
+		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -341,16 +341,16 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	var res sql.Result
 	if msg.PlatformMessageID != nil {
 		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
-			VALUES(?,?,?,?,?,?,?,?,?)`,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
-			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw)
+			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning)
 	} else {
 		res, err = tx.ExecContext(ctx, `INSERT INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
-			VALUES(?,?,?,?,?,NULL,?,?,?)`,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning)
+			VALUES(?,?,?,?,?,NULL,?,?,?,?)`,
 			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
-			string(content), msg.EventTime, msg.CreatedAt, msg.Raw)
+			string(content), msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning)
 	}
 	if err != nil {
 		return 0, false, fmt.Errorf("insert message: %w", err)
