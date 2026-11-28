@@ -5,9 +5,9 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - Go + SQLite 单进程，纯 Go 依赖（无 CGO）。
 - 协议端只接 OneBot v11，推荐用 [SnowLuma](https://github.com/SnowLuma/SnowLuma) 反向 WebSocket 接入。
 - 只做 QQ；不做 WebUI、插件市场、多平台、TTS/RAG/MCP。
-- 群聊所有消息进入同一个对话；私聊保留 AstrBot 式的多对话。
+- 群聊和私聊都只有一个会话、一条历史；不再有"对话"这一层。
 - 图片后台 VLM 转述 + pHash/dHash 去重；未完成转述时按多模态原图或文本占位符回退。
-- 私聊 frontdesk / worker 隔离：frontdesk 只派活和交付，worker 在独立上下文执行。
+- 私聊 frontdesk / worker 隔离：frontdesk 读取文件、派活、交付；worker 在独立上下文执行并可在需要时反问。
 
 ---
 
@@ -81,7 +81,7 @@ go build -o bin/mebot ./cmd/mebot
 
 - 群里所有非命令消息都会入库，带 QQ 号、群昵称和内容；机器人自己的回复也在同一对话。
 - 默认触发：@ 机器人、回复机器人的消息、唤醒前缀、关键词。
-- 一个群只有一个对话，不能 `/new`；只能 `/clear` 清空。
+- 一个群一条历史，只能 `/clear` 清空。
 - 生成时取消息快照：只基于触发时（实际开始生成时）已经入库的消息；生成期间的新消息不会进入这次请求。
 - 图片转述未完成时：
   - 群模型支持视觉：直接把原图发给模型；
@@ -92,7 +92,7 @@ go build -o bin/mebot ./cmd/mebot
 群命令（仅 `owner_qq`）：
 
 ```text
-/clear   清空本群对话
+/clear   清空本群历史
 /sid     查看群号与会话 id
 /status  运行状态
 /help    帮助
@@ -100,15 +100,11 @@ go build -o bin/mebot ./cmd/mebot
 
 ### 私聊
 
-只允许 `owner_qq`。私聊支持多对话：
+只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念：
 
 ```text
-/new [标题]       新建并切换对话
-/list             列出对话
-/switch <序号|id> 切换对话
-/clear            清空当前对话
-/del <序号|id>    删除对话
-/cancel [任务id]  取消任务；省略则取消全部活动任务
+/clear            清空私聊历史
+/cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
 /status           运行状态
 /help             帮助
@@ -116,12 +112,23 @@ go build -o bin/mebot ./cmd/mebot
 
 私聊由两个角色组成：
 
-1. **Frontdesk**：面向用户的调度 Agent。只理解需求、回答简单问题、调用 `dispatch_task` 派活、把结果汇报给用户。不会自己执行 shell/文件操作。
-2. **Worker**：每个任务一个全新上下文，在 `data/workspace/<task_id>/` 下使用 `run_shell`、`read_file`、`write_file`、`list_dir`、`web_fetch`。它不能直接给用户发 QQ。
+1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `ls`、`tree`、`cat`、`bash`（只读沙箱）、`send_file`、`dispatch`、`view_tasks`、`revoke`、`answer_task`。它自己不做实际工作，只理解需求、查看文件、派活、交付。
+2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。工具只有三个：
+   - `bash`：一次性执行，必须传超时，上限 600 秒；
+   - `read_image`：把本地图片作为视觉输入加载；
+   - `ask`：需要确认时向前台提问。
 
-worker 结束后，结果会回到 frontdesk，由 frontdesk 用自己的人设交付；如果 frontdesk 交付失败，会降级直接发送结果。
+任务状态只有三种：`running`（运行中）、`finished`（结束，成功或失败）、`revoked`（已撤回）。
 
-任务状态：`queued → running → succeeded / failed / cancelled / interrupted`。Mebot 重启时未完成任务标记为 `interrupted`，不会自动续跑。
+几个行为约定：
+
+- 同时最多 5 个 worker 槽位（`agent.max_parallel_tasks`）；满了 `dispatch` 直接报忙，不排队。
+- worker 结束、提问、撤回完成，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。
+- `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
+- `revoke`：运行中的任务会等当前命令结束，然后注入撤回消息让 worker 恢复原状；已结束的任务会从保存的 transcript 恢复上下文再执行恢复。恢复完成后照常通知 frontdesk。
+- 交付文件：`send_file` 把文件复制到 `agent.outbox`，再通过 OneBot `upload_private_file` 以 `file://<outbox_mount>/<name>` 发给 SnowLuma。需要把宿主目录挂进 SnowLuma 容器（见下文部署）。
+
+群聊不接 frontdesk，也没有任何工具，行为不变。
 
 ---
 
@@ -133,7 +140,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
                               ▼
                     单 goroutine ingest（保序）
                      ├─ ACL / 命令
-                     ├─ 会话、对话、消息、图片占位入库
+                     ├─ 会话、消息、图片占位入库
                      └─ 触发判断
                               │
           ┌───────────────────┼────────────────────┐
@@ -143,8 +150,9 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
           │                   │
           ▼                   ▼
    group LLM           frontdesk LLM
-          │                   ├─ dispatch_task ─▶ worker 池
-          │                   └─ 交付 ◀───────────┘
+          │                   ├─ dispatch ─▶ worker 池（bash/read_image/ask）
+          │                   ├─ send_file ─▶ outbox ─▶ SnowLuma
+          │                   └─ 通知/提问 ◀──────────┘
           ▼
        OneBot 发送并入库
 ```
@@ -171,10 +179,11 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 - `data/mebot.db`：SQLite（WAL）。
 - `data/media/images/<年>/<月>/`：原图与 1568px 视觉副本。
 - `data/workspace/<task_id>/`：worker 工作区。
+- `data/outbox/`：交付文件的共享目录（挂载到 SnowLuma 容器的 `/outbox`）。
 
-`/clear` 只删除对话消息，不清理图片去重缓存与媒体文件。
+`/clear` 只删除消息，不清理图片去重缓存、媒体文件、任务工作区和 outbox。
 
-群会话由 partial unique index 强制唯一；私聊可以创建多个对话并用 `active_conversation_id` 切换。
+会话唯一性由 `UNIQUE(platform, kind, peer_id)` 保证；消息直接归属会话。
 
 ### 图片去重
 
@@ -188,10 +197,10 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 
 - 单 ingest goroutine 保证消息入库顺序。
 - 每群一个串行 worker；触发合并，`/clear` 与生成按队列串行。
-- 每个私聊会话一个串行 worker；用户消息、命令、任务完成交付有序。
+- 每个私聊会话一个串行 worker：用户消息、命令、任务通知按序处理；后台任务最多 5 个并发。
 - SQLite 单写连接 + WAL + busy_timeout。
 - 群回复只有在发送成功后才入库，避免发送失败污染后续上下文。
-- 重启时：图片任务恢复到待处理；未完成任务标记 interrupted。
+- 重启时：图片任务恢复到待处理；未完成任务标记为 `finished` 并记录中断原因（不会续跑，也不会自动汇报）。
 
 ---
 
@@ -202,6 +211,8 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | 配置 | 说明 |
 |---|---|
 | `owner_qq` | 私聊唯一允许的 QQ，也是群命令管理员 |
+| `bot_name` | 机器人名字，写入群聊系统提示 |
+| `persona` | 追加到群聊系统提示末尾的人设/口吻文本；留空使用默认群友语气 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
 | `groups.context` | 群 prompt 的 token / 消息数预算 |
@@ -210,7 +221,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `llm.vlm` | 图片转述模型；仅 `image.caption.enabled: true` 时需要 |
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
-| `agent.*` | worker 并发、步数、超时、工作区 |
+| `agent.*` | worker 并发（5）、步数、超时、工作区、outbox 与文件大小上限 |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
 
@@ -227,12 +238,12 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 
 测试使用 `httptest` 模拟 OneBot / LLM / 图片服务器，不需要真实 QQ 或模型：
 
-- `internal/store`：群对话唯一、快照、幂等、私聊多对话。
+- `internal/store`：会话唯一、消息快照/幂等、任务状态排序。
 - `internal/imagehash`：同图/近似图/不同图距离。
 - `internal/media`：近似图只调用一次 VLM、VLM 失败回退。
 - `internal/onebot`：反向 WS 鉴权、事件接收、action echo。
 - `internal/reply`：触发、prompt、发送、回复入库。
-- `internal/agent`：frontdesk 派活 → worker → 交付，worker 上下文隔离。
+- `internal/agent`：frontdesk 派活 → worker → 通知/交付，以及满槽报忙。
 - `internal/app`：真实 WS → 群消息入库 → @ 触发 → 发送的端到端流程。
 
 ---
@@ -240,9 +251,9 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 ## 限制与安全
 
 - Mebot 停机期间的消息不会回填。
-- v1 只发送文本；worker 产物以工作区路径告知，不自动上传 QQ 文件。
-- 群聊不开放工具；只有私聊 worker 有 shell/文件/网页能力。
-- `run_shell` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用，并建议在独立用户/容器中运行。
+- frontdesk 的 `bash` 用 `systemd-run` 做只读沙箱（`ProtectSystem=strict` + `ProtectHome=read-only`），不能写本地文件，但保留联网能力；因此它能读整机文件（含配置里的 API key），自用场景请知悉。
+- worker 的 `bash` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用。
+- 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
 - 私聊仅 owner；群白名单默认拒绝。
 - 配置修改后需要重启，不支持热加载。
 - 不做多账号、多平台、Dashboard、插件运行时。

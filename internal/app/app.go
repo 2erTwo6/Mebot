@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -116,18 +115,13 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 		a.log.Error("ensure group session", "err", err)
 		return
 	}
-	conv, err := a.store.EnsureGroupConversation(ctx, session.ID, p.GroupName)
-	if err != nil {
-		a.log.Error("ensure group conversation", "err", err)
-		return
-	}
 	if name, args, ok := parseCommand(p.Text); ok && p.SenderID == a.cfg.OwnerQQ {
-		if a.handleGroupCommand(ctx, p, session, conv, name, args) {
+		if a.handleGroupCommand(ctx, p, session, name, args) {
 			return
 		}
 	}
 	wake := reply.StripWakePrefix(p, a.cfg.Groups.Triggers.WakePrefix)
-	_, inserted, err := a.ingestMessage(ctx, p, session, conv)
+	_, inserted, err := a.ingestMessage(ctx, p, session)
 	if err != nil {
 		a.log.Error("ingest group message", "err", err)
 		return
@@ -142,7 +136,6 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 	selfID := int64(p.Event.SelfID)
 	a.reply.Submit(model.Trigger{
 		SessionID:        session.ID,
-		ConversationID:   conv.ID,
 		Reason:           reason,
 		Hint:             hint,
 		TriggerMessageID: int64(p.MessageID),
@@ -169,34 +162,22 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 		a.log.Error("ensure private session", "err", err)
 		return
 	}
-	conv, err := a.store.GetActiveConversation(ctx, session.ID)
-	if err != nil {
-		a.log.Error("load private conversation", "err", err)
-		return
-	}
 	if name, args, ok := parseCommand(p.Text); ok {
-		if a.handlePrivateCommand(ctx, p, session, conv, name, args) {
+		if a.handlePrivateCommand(ctx, p, session, name, args) {
 			return
 		}
 	}
-	if conv == nil {
-		conv, err = a.store.CreatePrivateConversation(ctx, session.ID, titleFromText(p.Text))
-		if err != nil {
-			a.log.Error("create private conversation", "err", err)
-			return
-		}
-	}
-	msg, inserted, err := a.ingestMessage(ctx, p, session, conv)
+	msg, inserted, err := a.ingestMessage(ctx, p, session)
 	if err != nil {
 		a.log.Error("ingest private message", "err", err)
 		return
 	}
 	if inserted {
-		a.agent.SubmitUser(session, conv, msg)
+		a.agent.SubmitUser(session, msg)
 	}
 }
 
-func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *model.Session, conv *model.Conversation) (*model.Message, bool, error) {
+func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *model.Session) (*model.Message, bool, error) {
 	assets := make([]model.ImageAsset, 0, len(p.Images))
 	for _, ref := range p.Images {
 		if ref.PartIndex < 0 || ref.PartIndex >= len(p.Parts) {
@@ -216,7 +197,6 @@ func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *mode
 	}
 	msg := &model.Message{
 		SessionID:         session.ID,
-		ConversationID:    conv.ID,
 		Role:              "user",
 		SenderID:          &senderID,
 		SenderName:        p.SenderName,
@@ -262,22 +242,22 @@ func parseCommand(text string) (name, args string, ok bool) {
 	return name, args, name != ""
 }
 
-func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session *model.Session, conv *model.Conversation, name, args string) bool {
+func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session *model.Session, name, args string) bool {
 	switch name {
 	case "help":
 		a.sendGroup(ctx, p.PeerID, groupHelp)
 	case "sid":
-		a.sendGroup(ctx, p.PeerID, fmt.Sprintf("群号：%d\n会话：%s\n对话：%s", p.PeerID, session.ID, conv.ID))
+		a.sendGroup(ctx, p.PeerID, fmt.Sprintf("群号：%d\n会话：%s", p.PeerID, session.ID))
 	case "status":
 		a.sendGroup(ctx, p.PeerID, a.statusText())
 	case "clear":
-		boundary, _ := a.store.MaxMessageID(ctx, conv.ID)
-		a.reply.SubmitControl(session.ID, conv.ID, p.PeerID, p.GroupName, func(cctx context.Context) error {
-			n, err := a.store.ClearConversationUpTo(cctx, conv.ID, boundary)
+		boundary, _ := a.store.MaxMessageID(ctx, session.ID)
+		a.reply.SubmitControl(session.ID, p.PeerID, p.GroupName, func(cctx context.Context) error {
+			n, err := a.store.ClearSessionUpTo(cctx, session.ID, boundary)
 			if err != nil {
 				return err
 			}
-			a.sendGroup(cctx, p.PeerID, fmt.Sprintf("已清空群对话（删除 %d 条消息）。", n))
+			a.sendGroup(cctx, p.PeerID, fmt.Sprintf("已清空本群历史（删除 %d 条消息）。", n))
 			return nil
 		})
 	default:
@@ -286,63 +266,29 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 	return true
 }
 
-func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, session *model.Session, conv *model.Conversation, name, args string) bool {
+func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, session *model.Session, name, args string) bool {
 	switch name {
 	case "help":
 		a.sendPrivate(ctx, session.PeerID, privateHelp)
-	case "new":
-		title := strings.TrimSpace(args)
-		if title == "" {
-			title = "新对话"
-		}
-		c, err := a.store.CreatePrivateConversation(ctx, session.ID, title)
-		if err != nil {
-			a.sendPrivate(ctx, session.PeerID, "新建对话失败："+err.Error())
-			return true
-		}
-		a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已新建并切换到对话「%s」(#%s)。", title, shortID(c.ID)))
-	case "list":
-		a.listConversations(ctx, session)
-	case "switch":
-		a.switchConversation(ctx, session, args)
 	case "clear":
-		if conv == nil {
-			a.sendPrivate(ctx, session.PeerID, "当前没有对话。")
-			return true
-		}
-		boundary, _ := a.store.MaxMessageID(ctx, conv.ID)
-		a.agent.SubmitControl(session.ID, conv.ID, func(cctx context.Context) error {
-			n, err := a.store.ClearConversationUpTo(cctx, conv.ID, boundary)
+		boundary, _ := a.store.MaxMessageID(ctx, session.ID)
+		a.agent.SubmitControl(session.ID, func(cctx context.Context) error {
+			n, err := a.store.ClearSessionUpTo(cctx, session.ID, boundary)
 			if err != nil {
 				a.sendPrivate(cctx, session.PeerID, "清空失败："+err.Error())
 				return err
 			}
-			a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已清空当前对话（删除 %d 条消息）。", n))
+			a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已清空私聊历史（删除 %d 条消息）。", n))
 			return nil
 		})
-	case "del":
-		if conv == nil || strings.TrimSpace(args) == "" {
-			a.sendPrivate(ctx, session.PeerID, "用法：/del <序号|对话id前缀>")
-			return true
-		}
-		target, err := a.findConversation(ctx, session.ID, args)
-		if err != nil {
-			a.sendPrivate(ctx, session.PeerID, err.Error())
-			return true
-		}
-		if err := a.store.DeleteConversation(ctx, session.ID, target.ID); err != nil {
-			a.sendPrivate(ctx, session.PeerID, "删除失败："+err.Error())
-			return true
-		}
-		a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已删除对话「%s」。", target.Title))
 	case "cancel":
 		taskID := strings.TrimSpace(args)
 		if taskID == "" {
-			n, err := a.agent.CancelAllActive(ctx, session.ID)
+			n, err := a.agent.RevokeAllActive(ctx, session.ID)
 			if err != nil {
 				a.sendPrivate(ctx, session.PeerID, "取消失败："+err.Error())
 			} else {
-				a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已取消 %d 个任务。", n))
+				a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已请求撤回 %d 个任务。", n))
 			}
 			return true
 		}
@@ -351,10 +297,10 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 			a.sendPrivate(ctx, session.PeerID, "找不到任务。")
 			return true
 		}
-		if err := a.agent.CancelTask(ctx, session.ID, t.ID); err != nil {
-			a.sendPrivate(ctx, session.PeerID, "取消失败："+err.Error())
+		if err := a.agent.RevokeTask(ctx, session.ID, t.ID); err != nil {
+			a.sendPrivate(ctx, session.PeerID, "撤回失败："+err.Error())
 		} else {
-			a.sendPrivate(ctx, session.PeerID, "已请求取消任务 #"+shortID(t.ID))
+			a.sendPrivate(ctx, session.PeerID, "已请求撤回任务 #"+shortID(t.ID))
 		}
 	case "tasks":
 		a.listTasks(ctx, session)
@@ -364,65 +310,6 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 		return false
 	}
 	return true
-}
-
-func (a *App) listConversations(ctx context.Context, session *model.Session) {
-	convs, err := a.store.ListConversations(ctx, session.ID)
-	if err != nil {
-		a.sendPrivate(ctx, session.PeerID, "读取对话失败："+err.Error())
-		return
-	}
-	if len(convs) == 0 {
-		a.sendPrivate(ctx, session.PeerID, "还没有对话。发送任意消息会自动新建。")
-		return
-	}
-	active := ""
-	if c, _ := a.store.GetActiveConversation(ctx, session.ID); c != nil {
-		active = c.ID
-	}
-	var b strings.Builder
-	for i, c := range convs {
-		mark := " "
-		if c.ID == active {
-			mark = "*"
-		}
-		fmt.Fprintf(&b, "%s%d. %s (#%s)\n", mark, i+1, c.Title, shortID(c.ID))
-	}
-	a.sendPrivate(ctx, session.PeerID, strings.TrimSpace(b.String()))
-}
-
-func (a *App) switchConversation(ctx context.Context, session *model.Session, args string) {
-	if strings.TrimSpace(args) == "" {
-		a.sendPrivate(ctx, session.PeerID, "用法：/switch <序号|对话id前缀>")
-		return
-	}
-	target, err := a.findConversation(ctx, session.ID, args)
-	if err != nil {
-		a.sendPrivate(ctx, session.PeerID, err.Error())
-		return
-	}
-	if err := a.store.SetActiveConversation(ctx, session.ID, target.ID); err != nil {
-		a.sendPrivate(ctx, session.PeerID, "切换失败："+err.Error())
-		return
-	}
-	a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已切换到对话「%s」。", target.Title))
-}
-
-func (a *App) findConversation(ctx context.Context, sessionID, ref string) (*model.Conversation, error) {
-	ref = strings.TrimSpace(strings.TrimPrefix(ref, "#"))
-	convs, err := a.store.ListConversations(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := strconv.Atoi(ref); err == nil && n >= 1 && n <= len(convs) {
-		return &convs[n-1], nil
-	}
-	for i := range convs {
-		if convs[i].ID == ref || strings.HasPrefix(convs[i].ID, ref) {
-			return &convs[i], nil
-		}
-	}
-	return nil, fmt.Errorf("找不到对话 %q", ref)
 }
 
 func (a *App) listTasks(ctx context.Context, session *model.Session) {
@@ -437,9 +324,20 @@ func (a *App) listTasks(ctx context.Context, session *model.Session) {
 	}
 	var b strings.Builder
 	for _, t := range tasks {
-		fmt.Fprintf(&b, "#%s [%s] %s\n", shortID(t.ID), t.Status, t.Title)
+		fmt.Fprintf(&b, "#%s [%s] %s\n", shortID(t.ID), taskStatusWord(t.Status), t.Title)
 	}
 	a.sendPrivate(ctx, session.PeerID, strings.TrimSpace(b.String()))
+}
+
+func taskStatusWord(s string) string {
+	switch s {
+	case model.TaskRunning:
+		return "运行中"
+	case model.TaskRevoked:
+		return "已撤回"
+	default:
+		return "结束"
+	}
 }
 
 func (a *App) statusText() string {
@@ -495,19 +393,6 @@ func splitText(s string, maxBytes int) []string {
 	return out
 }
 
-func titleFromText(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "新对话"
-	}
-	r := []rune(s)
-	if len(r) > 20 {
-		r = r[:20]
-		return string(r) + "…"
-	}
-	return string(r)
-}
-
 func shortID(id string) string {
 	if len(id) > 8 {
 		return id[:8]
@@ -546,12 +431,8 @@ const groupHelp = `群聊命令（仅主人）：
 /help   显示本帮助`
 
 const privateHelp = `私聊命令：
-/new [标题]       新建并切换对话
-/list             列出对话
-/switch <序号|id> 切换对话
-/clear            清空当前对话
-/del <序号|id>    删除对话
-/cancel [任务id]  取消任务（省略则取消全部）
+/clear            清空私聊历史
+/cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
-/status           运行状态
-/help             本帮助`
+/status           查看运行状态
+/help             帮助`

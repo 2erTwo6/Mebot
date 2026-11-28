@@ -68,10 +68,9 @@ func TestPipelineDeduplicatesNearImages(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
-	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
 
 	mk := func(id, url string) {
-		msg := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user",
+		msg := &model.Message{SessionID: s.ID, Role: "user",
 			Parts: []model.Part{{Type: model.PartImage, ImageID: id}}}
 		if _, _, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{{ID: id, SourceURL: url}}); err != nil {
 			t.Fatal(err)
@@ -139,8 +138,7 @@ func TestPipelineCaptionFallbackWhenDisabled(t *testing.T) {
 	defer st.Close()
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
-	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
-	msg := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", Parts: []model.Part{{Type: model.PartImage, ImageID: "x"}}}
+	msg := &model.Message{SessionID: s.ID, Role: "user", Parts: []model.Part{{Type: model.PartImage, ImageID: "x"}}}
 	_, _, _ = st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{{ID: "x", SourceURL: imgSrv.URL + "/x.png"}})
 	cfg := config.ImageConfig{MaxBytes: 1 << 20, Caption: config.CaptionConfig{Enabled: false}, Dedup: config.DedupConfig{PHashDistance: 6, DHashDistance: 8}}
 	p := New(st, cfg, t.TempDir(), nil, nil)

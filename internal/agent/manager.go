@@ -1,8 +1,9 @@
-// Package agent implements Mebot's private-chat frontdesk/worker split.
+// Package agent implements Mebot's private frontdesk/worker split.
 //
-// The frontdesk agent is the only component that speaks to the user. It owns
-// dispatch/list/get/cancel tools. A worker runs each task in a fresh context
-// with shell/file/web tools and never has access to the OneBot send API.
+// The frontdesk is the only component that speaks to the user. It owns file
+// reading, task dispatch, task inspection, delivery, revocation and answer
+// tools. Each task gets a fresh worker with bash/read_image/ask tools and a
+// private workspace; a worker never has access to the OneBot send API.
 package agent
 
 import (
@@ -11,8 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -20,79 +24,75 @@ import (
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
+	"github.com/2erTwo6/mebot/internal/prompt"
 	"github.com/2erTwo6/mebot/internal/store"
 )
 
-// Sender is the private-message send surface.
+// Sender is the private-message surface: text and file uploads.
 type Sender interface {
 	SendPrivate(ctx context.Context, userID int64, message []onebot.Segment) (int64, error)
+	UploadPrivateFile(ctx context.Context, userID int64, path, name string) error
 }
 
 type turnKind int
 
 const (
 	turnUser turnKind = iota
-	turnDelivery
+	turnNotice
 	turnControl
 )
 
 type turn struct {
-	kind           turnKind
-	messageID      int64
-	conversationID string
-	control        func(context.Context) error
+	kind      turnKind
+	messageID int64
+	text      string
+	control   func(context.Context) error
 }
 
-// Manager owns private session workers and the worker task pool.
+// Manager owns per-session frontdesk workers and the worker task slots.
 type Manager struct {
-	store        *store.Store
-	cfg          *config.Config
-	orchestrator *llm.Client
-	worker       *llm.Client
-	api          Sender
-	log          *slog.Logger
-
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-
-	mu       sync.Mutex
-	sessions map[string]*sessionWorker
-	closed   bool
-
-	taskCh  chan string
-	taskMu  sync.Mutex
-	cancels map[string]context.CancelFunc
+	store     *store.Store
+	cfg       *config.Config
+	frontdesk *llm.Client
+	worker    *llm.Client
+	api       Sender
+	log       *slog.Logger
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	sessions  map[string]*sessionWorker
+	runs      map[string]*taskRun
+	restores  map[string]*taskRun
+	asks      map[string]*pendingAsk
+	closed    bool
 }
 
 // New creates the private agent manager.
-func New(st *store.Store, cfg *config.Config, orchestrator, worker *llm.Client, api Sender, log *slog.Logger) *Manager {
+func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api Sender, log *slog.Logger) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Manager{
-		store:        st,
-		cfg:          cfg,
-		orchestrator: orchestrator,
-		worker:       worker,
-		api:          api,
-		log:          log.With("component", "agent"),
-		sessions:     make(map[string]*sessionWorker),
-		taskCh:       make(chan string, 64),
-		cancels:      make(map[string]context.CancelFunc),
+		store:     st,
+		cfg:       cfg,
+		frontdesk: frontdesk,
+		worker:    worker,
+		api:       api,
+		log:       log.With("component", "agent"),
+		sessions:  make(map[string]*sessionWorker),
+		runs:      make(map[string]*taskRun),
+		restores:  make(map[string]*taskRun),
+		asks:      make(map[string]*pendingAsk),
 	}
 }
 
-// Start launches the worker pool.
+// Start prepares the manager context.
 func (m *Manager) Start(parent context.Context) {
 	m.ctx, m.cancel = context.WithCancel(parent)
-	for i := 0; i < m.cfg.Agent.MaxParallelTasks; i++ {
-		m.wg.Add(1)
-		go m.taskLoop()
-	}
 }
 
-// Close cancels running tasks and waits for all goroutines.
+// Close cancels every running task and waits for goroutines.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	if m.closed {
@@ -100,58 +100,282 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
+	for _, tr := range m.runs {
+		tr.requestRevoke()
+	}
 	m.mu.Unlock()
 	if m.cancel != nil {
 		m.cancel()
 	}
-	m.taskMu.Lock()
-	for _, cancel := range m.cancels {
-		cancel()
-	}
-	m.taskMu.Unlock()
 	m.wg.Wait()
 }
 
 // SubmitUser enqueues a private user turn.
-func (m *Manager) SubmitUser(session *model.Session, conversation *model.Conversation, msg *model.Message) {
-	if msg == nil || conversation == nil {
+func (m *Manager) SubmitUser(session *model.Session, msg *model.Message) {
+	if msg == nil {
 		return
 	}
 	w := m.ensureWorker(session.ID)
 	if w == nil {
 		return
 	}
-	m.enqueue(w, turn{kind: turnUser, messageID: msg.ID, conversationID: conversation.ID})
+	m.enqueue(w, turn{kind: turnUser, messageID: msg.ID})
 }
 
-// SubmitControl enqueues a control operation in the session's turn order.
-func (m *Manager) SubmitControl(sessionID, conversationID string, fn func(context.Context) error) {
+// SubmitControl enqueues a conversation-mutating operation in turn order.
+func (m *Manager) SubmitControl(sessionID string, fn func(context.Context) error) {
 	w := m.ensureWorker(sessionID)
 	if w == nil {
 		return
 	}
-	m.enqueue(w, turn{kind: turnControl, conversationID: conversationID, control: fn})
+	m.enqueue(w, turn{kind: turnControl, control: fn})
 }
 
-// SubmitDelivery asks the frontdesk to report all pending task results for a
-// session. Calls are coalesced while a delivery is already queued.
-func (m *Manager) SubmitDelivery(sessionID string) {
-	w := m.ensureWorker(sessionID)
-	if w == nil {
+// Dispatch starts a worker for the task and returns immediately. When all
+// slots are busy it fails instead of queueing: task states stay exactly
+// running / finished / revoked.
+func (m *Manager) Dispatch(ctx context.Context, session *model.Session, title, instructions string) (*model.Task, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "未命名任务"
+	}
+	instructions = strings.TrimSpace(instructions)
+	if instructions == "" {
+		return nil, errors.New("任务提示词不能为空")
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("mebot 正在关闭")
+	}
+	if len(m.runs) >= m.cfg.Agent.MaxParallelTasks {
+		n := len(m.runs)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("后台任务已满（%d 个在跑），等一个结束再派", n)
+	}
+	task := &model.Task{
+		ID:           uuid.NewString(),
+		SessionID:    session.ID,
+		Title:        title,
+		Instructions: instructions,
+		Status:       model.TaskRunning,
+		CreatedAt:    store.NowMS(),
+		StartedAt:    store.NowMS(),
+	}
+	tr := &taskRun{
+		task:      task,
+		sessionID: session.ID,
+		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
+	}
+	m.runs[task.ID] = tr
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	if err := m.store.CreateTask(ctx, task); err != nil {
+		m.mu.Lock()
+		delete(m.runs, task.ID)
+		m.mu.Unlock()
+		m.wg.Done()
+		return nil, err
+	}
+	go m.execute(tr)
+	return task, nil
+}
+
+func (m *Manager) execute(tr *taskRun) {
+	defer m.wg.Done()
+	defer m.finishRun(tr)
+	if err := os.MkdirAll(tr.workspace, 0o755); err != nil {
+		m.log.Error("create task workspace", "task", tr.task.ID, "err", err)
+		m.closeTask(tr, model.TaskFinished, "", "创建工作目录失败: "+err.Error(), nil)
 		return
 	}
-	w.mu.Lock()
-	if w.deliveryPending {
-		w.mu.Unlock()
-		return
+	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.Agent.TaskTimeout.D())
+	tr.setCtx(ctx)
+	defer cancel()
+
+	runID := uuid.NewString()
+	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS())
+
+	messages := []llm.Message{
+		llm.SystemText(workerSystem(tr.workspace, tr.task.Title)),
+		llm.UserText(tr.task.Instructions),
 	}
-	w.deliveryPending = true
-	w.mu.Unlock()
-	if !m.enqueue(w, turn{kind: turnDelivery}) {
-		w.mu.Lock()
-		w.deliveryPending = false
-		w.mu.Unlock()
+	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps, true)
+	status := model.TaskFinished
+	errText := ""
+	if runErr != nil {
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			errText = "任务超时或被取消"
+		} else {
+			errText = runErr.Error()
+		}
 	}
+
+	if tr.isRevoked() {
+		// Restore runs on a fresh budget: the main task may already be old.
+		rctx, rcancel := context.WithTimeout(m.ctx, 10*time.Minute)
+		defer rcancel()
+		restore := append(messages, llm.UserText(revokeInstruction))
+		restored, msgs, rusage, _ := m.runWorker(rctx, tr, restore, m.cfg.Agent.RevokeSteps, false)
+		messages = msgs
+		usage = addUsage(usage, rusage)
+		status = model.TaskRevoked
+		errText = ""
+		if strings.TrimSpace(restored) != "" {
+			text = restored
+		} else if strings.TrimSpace(text) == "" {
+			text = "任务已撤回，恢复流程结束。"
+		}
+	}
+
+	artifacts := collectArtifacts(tr.workspace, 100)
+	m.closeTaskWithRun(tr, runID, status, text, errText, artifacts, usage, messages)
+}
+
+// closeTask finalizes a task that never reached the worker loop.
+func (m *Manager) closeTask(tr *taskRun, status, text, errText string, artifacts []string) {
+	m.closeTaskWithRun(tr, "", status, text, errText, artifacts, llm.Usage{}, nil)
+}
+
+func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText string, artifacts []string, usage llm.Usage, transcript []llm.Message) {
+	ctx := context.Background()
+	if strings.TrimSpace(text) == "" && status == model.TaskFinished && errText == "" {
+		text = "任务结束，但没有返回报告。"
+	}
+	if runID != "" {
+		body, _ := json.Marshal(transcript)
+		_ = m.store.FinishAgentRun(ctx, runID, status, string(body), errText, usage.PromptTokens, usage.CompletionTokens)
+	}
+	if err := m.store.FinishTask(ctx, tr.task.ID, status, text, errText, artifacts); err != nil {
+		m.log.Error("finish task", "task", tr.task.ID, "err", err)
+	}
+	m.notify(tr.sessionID, taskNotice(tr.task, status, text, errText, artifacts))
+}
+
+// RevokeTask asks a running task to stop and restore its changes, or starts a
+// restore run for a task that already finished.
+func (m *Manager) RevokeTask(ctx context.Context, sessionID, taskID string) error {
+	task, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil || task.SessionID != sessionID {
+		return errors.New("任务不存在")
+	}
+	m.mu.Lock()
+	tr, running := m.runs[taskID]
+	_, restoring := m.restores[taskID]
+	pa := m.asks[taskID]
+	m.mu.Unlock()
+	if restoring {
+		return errors.New("任务正在撤回恢复中")
+	}
+	if running {
+		tr.requestRevoke()
+		if pa != nil {
+			pa.deliver(revokedAnswer)
+		}
+		return nil
+	}
+	if task.Status == model.TaskRevoked {
+		return errors.New("任务已经撤回过了")
+	}
+	transcript, err := m.store.LatestAgentRunTranscript(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	var messages []llm.Message
+	if strings.TrimSpace(transcript) != "" {
+		_ = json.Unmarshal([]byte(transcript), &messages)
+	}
+	if len(messages) == 0 {
+		messages = []llm.Message{
+			llm.SystemText(workerSystem(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title)),
+			llm.UserText(task.Instructions),
+		}
+	}
+	restore := &taskRun{
+		task:      task,
+		sessionID: sessionID,
+		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
+		revoke:    true,
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("mebot 正在关闭")
+	}
+	m.restores[taskID] = restore
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go m.restoreFinished(restore, messages)
+	return nil
+}
+
+func (m *Manager) restoreFinished(tr *taskRun, messages []llm.Message) {
+	defer m.wg.Done()
+	defer func() {
+		m.mu.Lock()
+		delete(m.restores, tr.task.ID)
+		m.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(m.ctx, 10*time.Minute)
+	defer cancel()
+	runID := uuid.NewString()
+	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "restore", m.worker.Model(), store.NowMS())
+	msgs := append(messages, llm.UserText(revokeInstruction))
+	text, msgs, usage, err := m.runWorker(ctx, tr, msgs, m.cfg.Agent.RevokeSteps, false)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	if strings.TrimSpace(text) == "" {
+		text = "任务已撤回，恢复流程结束。"
+	}
+	body, _ := json.Marshal(msgs)
+	_ = m.store.FinishAgentRun(context.Background(), runID, model.TaskRevoked, string(body), errText, usage.PromptTokens, usage.CompletionTokens)
+	artifacts := collectArtifacts(tr.workspace, 100)
+	_ = m.store.FinishTask(context.Background(), tr.task.ID, model.TaskRevoked, text, errText, artifacts)
+	m.notify(tr.sessionID, taskNotice(tr.task, model.TaskRevoked, text, errText, artifacts))
+}
+
+func (m *Manager) finishRun(tr *taskRun) {
+	m.mu.Lock()
+	delete(m.runs, tr.task.ID)
+	m.mu.Unlock()
+}
+
+// AnswerTask feeds an answer to a worker blocked in ask.
+func (m *Manager) AnswerTask(sessionID, taskID, answer string) error {
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		return errors.New("答案不能为空")
+	}
+	m.mu.Lock()
+	pa := m.asks[taskID]
+	m.mu.Unlock()
+	if pa == nil || pa.sessionID != sessionID {
+		return errors.New("没有等待回答的询问")
+	}
+	pa.deliver(answer)
+	return nil
+}
+
+func (m *Manager) ensureWorker(sessionID string) *sessionWorker {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if w, ok := m.sessions[sessionID]; ok {
+		return w
+	}
+	w := &sessionWorker{manager: m, sessionID: sessionID, ch: make(chan turn, 32)}
+	m.sessions[sessionID] = w
+	m.wg.Add(1)
+	go w.run()
+	return w
 }
 
 func (m *Manager) enqueue(w *sessionWorker, t turn) bool {
@@ -164,201 +388,23 @@ func (m *Manager) enqueue(w *sessionWorker, t turn) bool {
 	}
 }
 
-// Dispatch creates a task and schedules it. The frontdesk is expected to tell
-// the user that the task is running; the result arrives asynchronously.
-func (m *Manager) Dispatch(ctx context.Context, sessionID, conversationID, title, instructions string) (*model.Task, error) {
-	tasks, err := m.store.ListTasks(ctx, sessionID, 100)
-	if err != nil {
-		return nil, err
-	}
-	active := 0
-	for _, t := range tasks {
-		if t.Status == model.TaskQueued || t.Status == model.TaskRunning {
-			active++
-		}
-	}
-	if active >= m.cfg.Agent.MaxTasksPerUser {
-		return nil, fmt.Errorf("too many active tasks (%d)", active)
-	}
-	title = strings.TrimSpace(title)
-	if title == "" {
-		title = "未命名任务"
-	}
-	t := &model.Task{
-		ID:             uuid.NewString(),
-		SessionID:      sessionID,
-		ConversationID: conversationID,
-		Title:          title,
-		Instructions:   instructions,
-		Status:         model.TaskQueued,
-	}
-	if err := m.store.CreateTask(ctx, t); err != nil {
-		return nil, err
-	}
-	select {
-	case m.taskCh <- t.ID:
-	default:
-		_ = m.store.FinishTask(ctx, t.ID, model.TaskFailed, "", "task queue full", nil)
-		return nil, errors.New("task queue is full")
-	}
-	return t, nil
-}
-
-// CancelTask cancels a queued or running task owned by sessionID.
-func (m *Manager) CancelTask(ctx context.Context, sessionID, taskID string) error {
-	t, err := m.store.GetTask(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	if t == nil || t.SessionID != sessionID {
-		return errors.New("task not found")
-	}
-	switch t.Status {
-	case model.TaskQueued:
-		if err := m.store.FinishTask(ctx, t.ID, model.TaskCancelled, "", "cancelled by user", t.Artifacts); err != nil {
-			return err
-		}
-		m.SubmitDelivery(sessionID)
-		return nil
-	case model.TaskRunning:
-		m.taskMu.Lock()
-		cancel := m.cancels[taskID]
-		m.taskMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		return nil
-	default:
-		return fmt.Errorf("task is already %s", t.Status)
-	}
-}
-
-// CancelAllActive cancels every queued/running task in a session.
-func (m *Manager) CancelAllActive(ctx context.Context, sessionID string) (int, error) {
-	tasks, err := m.store.ListTasks(ctx, sessionID, 100)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, t := range tasks {
-		if t.Status == model.TaskQueued || t.Status == model.TaskRunning {
-			if err := m.CancelTask(ctx, sessionID, t.ID); err == nil {
-				n++
-			}
-		}
-	}
-	return n, nil
-}
-
-// GetTask returns a task owned by the session.
-func (m *Manager) GetTask(ctx context.Context, sessionID, taskID string) (*model.Task, error) {
-	t, err := m.store.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	if t == nil || t.SessionID != sessionID {
-		return nil, errors.New("task not found")
-	}
-	return t, nil
-}
-
-// ListTasks returns recent tasks for the session.
-func (m *Manager) ListTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
-	return m.store.ListTasks(ctx, sessionID, limit)
-}
-
-func (m *Manager) taskLoop() {
-	defer m.wg.Done()
-	for {
-		select {
-		case <-m.ctx.Done():
-			return
-		case id := <-m.taskCh:
-			m.runTask(id)
-		}
-	}
-}
-
-func (m *Manager) runTask(id string) {
-	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.Agent.TaskTimeout.D())
-	defer cancel()
-	t, err := m.store.GetTask(ctx, id)
-	if err != nil || t == nil {
-		m.log.Error("load task", "task", id, "err", err)
+func (m *Manager) notify(sessionID, text string) {
+	if strings.TrimSpace(text) == "" {
 		return
 	}
-	if t.Status != model.TaskQueued {
+	w := m.ensureWorker(sessionID)
+	if w == nil {
 		return
 	}
-	m.taskMu.Lock()
-	m.cancels[id] = cancel
-	m.taskMu.Unlock()
-	defer func() {
-		m.taskMu.Lock()
-		delete(m.cancels, id)
-		m.taskMu.Unlock()
-	}()
-
-	if err := m.store.StartTask(ctx, id); err != nil {
-		m.log.Error("start task", "task", id, "err", err)
-		return
+	if !m.enqueue(w, turn{kind: turnNotice, text: text}) {
+		m.log.Warn("task notice dropped", "session", sessionID)
 	}
-	runID := uuid.NewString()
-	_ = m.store.CreateAgentRun(ctx, runID, t.SessionID, t.ID, "worker", m.worker.Model(), store.NowMS())
-
-	result, artifacts, transcript, usage, runErr := m.executeWorker(ctx, t)
-	status := model.TaskSucceeded
-	errText := ""
-	if runErr != nil {
-		errText = runErr.Error()
-		switch {
-		case errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
-			status = model.TaskCancelled
-		default:
-			status = model.TaskFailed
-		}
-	}
-	if strings.TrimSpace(result) == "" {
-		if status == model.TaskSucceeded {
-			result = "任务完成，但执行 agent 没有返回报告。"
-		}
-	}
-	transcriptJSON, _ := json.Marshal(transcript)
-	_ = m.store.FinishAgentRun(ctx, runID, status, string(transcriptJSON), errText, usage.PromptTokens, usage.CompletionTokens)
-	if err := m.store.FinishTask(ctx, id, status, result, errText, artifacts); err != nil {
-		m.log.Error("finish task", "task", id, "err", err)
-	}
-	m.log.Info("task finished", "task", id, "status", status, "title", t.Title)
-	m.SubmitDelivery(t.SessionID)
-}
-
-func (m *Manager) ensureWorker(sessionID string) *sessionWorker {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return nil
-	}
-	if w, ok := m.sessions[sessionID]; ok {
-		return w
-	}
-	w := &sessionWorker{
-		manager:   m,
-		sessionID: sessionID,
-		ch:        make(chan turn, 32),
-	}
-	m.sessions[sessionID] = w
-	m.wg.Add(1)
-	go w.run()
-	return w
 }
 
 type sessionWorker struct {
 	manager   *Manager
 	sessionID string
 	ch        chan turn
-
-	mu              sync.Mutex
-	deliveryPending bool
 }
 
 func (w *sessionWorker) run() {
@@ -371,11 +417,8 @@ func (w *sessionWorker) run() {
 			switch t.kind {
 			case turnUser:
 				w.handleUser(t)
-			case turnDelivery:
-				w.mu.Lock()
-				w.deliveryPending = false
-				w.mu.Unlock()
-				w.handleDelivery(t)
+			case turnNotice:
+				w.handleNotice(t.text)
 			case turnControl:
 				if t.control != nil {
 					if err := t.control(w.manager.ctx); err != nil {
@@ -387,26 +430,264 @@ func (w *sessionWorker) run() {
 	}
 }
 
-func (m *Manager) taskSummary(ctx context.Context, sessionID string) string {
-	tasks, err := m.store.ListTasks(ctx, sessionID, 10)
-	if err != nil || len(tasks) == 0 {
-		return "最近没有任务。"
+func (w *sessionWorker) handleUser(t turn) {
+	m := w.manager
+	ctx := m.ctx
+	msg, err := m.store.GetMessage(ctx, t.messageID)
+	if err != nil || msg == nil {
+		m.log.Error("load private user message", "message", t.messageID, "err", err)
+		return
 	}
-	var b strings.Builder
-	b.WriteString("最近任务（# 后为任务 id 前缀）：\n")
+	session, err := m.store.GetSession(ctx, w.sessionID)
+	if err != nil || session == nil {
+		m.log.Error("load private session", "session", w.sessionID, "err", err)
+		return
+	}
+	history, images, err := m.loadHistory(ctx, w.sessionID)
+	if err != nil {
+		m.log.Error("load private history", "err", err)
+		return
+	}
+	system := m.frontdeskSystem(w.sessionID)
+	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
+	text, err := m.runFrontdesk(ctx, session, messages)
+	if err != nil {
+		m.log.Error("frontdesk turn failed", "session", w.sessionID, "err", err)
+		_, _ = m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text("处理失败：" + shortErr(err))})
+		return
+	}
+	m.sendReply(ctx, w.sessionID, session.PeerID, text)
+}
+
+func (w *sessionWorker) handleNotice(text string) {
+	m := w.manager
+	ctx := m.ctx
+	session, err := m.store.GetSession(ctx, w.sessionID)
+	if err != nil || session == nil {
+		m.log.Error("load private session", "session", w.sessionID, "err", err)
+		return
+	}
+	history, images, err := m.loadHistory(ctx, w.sessionID)
+	if err != nil {
+		m.log.Error("load history for notice", "err", err)
+	}
+	system := m.frontdeskSystem(w.sessionID)
+	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
+	messages = append(messages, llm.UserText("[系统通知]\n"+text))
+	out, err := m.runFrontdesk(ctx, session, messages)
+	if err != nil {
+		m.log.Error("frontdesk notice failed", "session", w.sessionID, "err", err)
+		return
+	}
+	m.sendReply(ctx, w.sessionID, session.PeerID, out)
+}
+
+// sendReply sends the frontdesk's answer and records it as one assistant
+// message so the next turn sees it.
+func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" || peerID == 0 {
+		return
+	}
+	for _, chunk := range splitText(text, 3500) {
+		if _, err := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
+			m.log.Error("send private reply", "user_id", peerID, "err", err)
+			return
+		}
+	}
+	msg := &model.Message{
+		SessionID:  sessionID,
+		Role:       "assistant",
+		SenderName: m.cfg.BotName,
+		Parts:      []model.Part{{Type: model.PartText, Text: text}},
+		CreatedAt:  store.NowMS(),
+		EventTime:  store.NowMS(),
+	}
+	if _, _, err := m.store.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		m.log.Error("store private reply", "err", err)
+	}
+}
+
+func (m *Manager) loadHistory(ctx context.Context, sessionID string) ([]model.Message, map[string]model.ImageAsset, error) {
+	maxID, err := m.store.MaxMessageID(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	msgs, err := m.store.ListMessagesUpTo(ctx, sessionID, maxID, 100)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := make([]string, 0)
+	for _, msg := range msgs {
+		for _, p := range msg.Parts {
+			if p.Type == model.PartImage && p.ImageID != "" {
+				ids = append(ids, p.ImageID)
+			}
+		}
+	}
+	images, err := m.store.ListImagesByIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	extra := make([]string, 0)
+	for _, a := range images {
+		if a.CanonicalID != "" {
+			extra = append(extra, a.CanonicalID)
+		}
+	}
+	if len(extra) > 0 {
+		canon, cerr := m.store.ListImagesByIDs(ctx, extra)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		for id, a := range canon {
+			images[id] = a
+		}
+	}
+	return msgs, images, nil
+}
+
+// FindTask resolves a full id or id prefix owned by the session.
+func (m *Manager) FindTask(ctx context.Context, sessionID, ref string) (*model.Task, error) {
+	ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "#"))
+	if ref == "" {
+		return nil, errors.New("任务 id 为空")
+	}
+	if t, err := m.store.GetTask(ctx, ref); err == nil && t != nil && t.SessionID == sessionID {
+		return t, nil
+	}
+	tasks, err := m.store.ListTasks(ctx, sessionID, 100)
+	if err != nil {
+		return nil, err
+	}
+	for i := range tasks {
+		if strings.HasPrefix(tasks[i].ID, ref) {
+			return &tasks[i], nil
+		}
+	}
+	return nil, errors.New("任务不存在")
+}
+
+// RevokeAllActive requests a revoke for every running task of the session.
+func (m *Manager) RevokeAllActive(ctx context.Context, sessionID string) (int, error) {
+	tasks, err := m.store.ListTasks(ctx, sessionID, 100)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
 	for _, t := range tasks {
-		short := t.ID
-		if len(short) > 8 {
-			short = short[:8]
+		if t.Status != model.TaskRunning {
+			continue
 		}
-		fmt.Fprintf(&b, "- #%s [%s] %s", short, t.Status, t.Title)
-		if t.DeliveryError != "" {
-			b.WriteString("（交付失败：" + t.DeliveryError + "）")
+		if err := m.RevokeTask(ctx, sessionID, t.ID); err == nil {
+			n++
 		}
-		if t.Status == model.TaskSucceeded && t.Result != "" && t.DeliveredAt == 0 {
-			b.WriteString("（结果待汇报）")
-		}
-		b.WriteString("\n")
 	}
+	return n, nil
+}
+
+// taskRun is the in-memory handle for one executing task.
+type taskRun struct {
+	task      *model.Task
+	sessionID string
+	workspace string
+	mu        sync.Mutex
+	revoke    bool
+	inTool    bool
+	ctx       context.Context
+}
+
+func (tr *taskRun) setCtx(ctx context.Context) {
+	tr.mu.Lock()
+	tr.ctx = ctx
+	tr.mu.Unlock()
+}
+
+func (tr *taskRun) requestRevoke() {
+	tr.mu.Lock()
+	tr.revoke = true
+	tr.mu.Unlock()
+}
+
+func (tr *taskRun) isRevoked() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.revoke
+}
+
+func (tr *taskRun) toolStart() {
+	tr.mu.Lock()
+	tr.inTool = true
+	tr.mu.Unlock()
+}
+
+func (tr *taskRun) toolEnd() {
+	tr.mu.Lock()
+	tr.inTool = false
+	tr.mu.Unlock()
+}
+
+// pendingAsk is one worker question waiting for the frontdesk.
+type pendingAsk struct {
+	taskID    string
+	sessionID string
+	title     string
+	question  string
+	ch        chan string
+}
+
+const revokedAnswer = "\x00revoked"
+
+func (pa *pendingAsk) deliver(answer string) {
+	select {
+	case pa.ch <- answer:
+	default:
+	}
+}
+
+func taskNotice(t *model.Task, status, text, errText string, artifacts []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[任务%s] #%s《%s》\n", statusWord(status), shortID(t.ID), t.Title)
+	if status == model.TaskRevoked {
+		b.WriteString("撤回恢复结果：\n")
+	} else {
+		b.WriteString("最终报告：\n")
+	}
+	if strings.TrimSpace(text) != "" {
+		b.WriteString(truncate(text, 6000) + "\n")
+	}
+	if errText != "" {
+		b.WriteString("错误：" + truncate(errText, 1500) + "\n")
+	}
+	if len(artifacts) > 0 {
+		b.WriteString("产物：\n- " + strings.Join(artifacts[:minInt(len(artifacts), 20)], "\n- ") + "\n")
+	}
+	b.WriteString("你可以直接回复用户，或用 send_file 交付产物。")
 	return b.String()
+}
+
+func statusWord(s string) string {
+	switch s {
+	case model.TaskRunning:
+		return "运行中"
+	case model.TaskRevoked:
+		return "已撤回"
+	default:
+		return "结束"
+	}
+}
+
+func addUsage(a, b llm.Usage) llm.Usage {
+	return llm.Usage{
+		PromptTokens:     a.PromptTokens + b.PromptTokens,
+		CompletionTokens: a.CompletionTokens + b.CompletionTokens,
+		TotalTokens:      a.TotalTokens + b.TotalTokens,
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

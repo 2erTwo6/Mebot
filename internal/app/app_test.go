@@ -48,9 +48,11 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 			},
 		},
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
-		Agent: config.AgentConfig{Workspace: t.TempDir(), MaxParallelTasks: 1, MaxSteps: 2,
-			TaskTimeout: config.Duration(5 * time.Second), ShellTimeout: config.Duration(2 * time.Second),
-			MaxOutputBytes: 4096, MaxTasksPerUser: 5},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
+			MaxParallelTasks: 1, MaxSteps: 2,
+			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
+			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096,
+			MaxFileBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -129,13 +131,8 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
-		conv, _ := st.GetActiveConversation(ctx, s.ID)
-		if conv == nil {
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		max, _ := st.MaxMessageID(ctx, conv.ID)
-		msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 20)
+		max, _ := st.MaxMessageID(ctx, s.ID)
+		msgs, _ := st.ListMessagesUpTo(ctx, s.ID, max, 20)
 		var hasUser, hasAssistant bool
 		for _, m := range msgs {
 			if m.Role == "user" && strings.Contains(m.PlainText(), "你好") {
@@ -160,7 +157,7 @@ func fakeLLM(t *testing.T, text string) func(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-func TestPrivateNewConversationAndReply(t *testing.T) {
+func TestPrivateReplyAndHistory(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/test.db")
 	if err != nil {
 		t.Fatal(err)
@@ -181,9 +178,11 @@ func TestPrivateNewConversationAndReply(t *testing.T) {
 			},
 		},
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
-		Agent: config.AgentConfig{Workspace: t.TempDir(), MaxParallelTasks: 1, MaxSteps: 2,
-			TaskTimeout: config.Duration(5 * time.Second), ShellTimeout: config.Duration(2 * time.Second),
-			MaxOutputBytes: 4096, MaxTasksPerUser: 5},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
+			MaxParallelTasks: 1, MaxSteps: 2,
+			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
+			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096,
+			MaxFileBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -233,17 +232,6 @@ func TestPrivateNewConversationAndReply(t *testing.T) {
 
 	sendEvent(map[string]any{
 		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
-		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 10,
-		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
-		"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "/new 测试对话"}}},
-	})
-	if action := readAction(); action != "send_private_msg" {
-		t.Fatalf("action = %s", action)
-	}
-	// Let the control turn finish creating the conversation.
-	time.Sleep(100 * time.Millisecond)
-	sendEvent(map[string]any{
-		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
 		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 11,
 		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
 		"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "你好"}}},
@@ -255,27 +243,24 @@ func TestPrivateNewConversationAndReply(t *testing.T) {
 	for time.Now().Before(deadline) {
 		sess, _ := st.GetSession(ctx, "qq:private:42")
 		if sess != nil {
-			convs, _ := st.ListConversations(ctx, sess.ID)
-			if len(convs) == 1 {
-				max, _ := st.MaxMessageID(ctx, convs[0].ID)
-				msgs, _ := st.ListMessagesUpTo(ctx, convs[0].ID, max, 10)
-				var user, assistant bool
-				for _, m := range msgs {
-					if m.Role == "user" && m.PlainText() == "你好" {
-						user = true
-					}
-					if m.Role == "assistant" && m.PlainText() == "好的，收到" {
-						assistant = true
-					}
+			max, _ := st.MaxMessageID(ctx, sess.ID)
+			msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 10)
+			var user, assistant bool
+			for _, m := range msgs {
+				if m.Role == "user" && m.PlainText() == "你好" {
+					user = true
 				}
-				if user && assistant {
-					return
+				if m.Role == "assistant" && m.PlainText() == "好的，收到" {
+					assistant = true
 				}
+			}
+			if user && assistant {
+				return
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("private conversation was not stored correctly")
+	t.Fatal("private history was not stored correctly")
 }
 
 func dialWS(t *testing.T, ts *httptest.Server, token, selfID string) *websocket.Conn {

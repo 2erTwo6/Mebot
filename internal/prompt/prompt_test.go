@@ -72,3 +72,20 @@ func TestBuildGroupPendingImageVisionAndFallback(t *testing.T) {
 		t.Fatalf("expected placeholder, got %q", text)
 	}
 }
+
+func TestBuildGroupPersona(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "hi"}}}}
+	out := BuildGroup(msgs, GroupOptions{
+		BotName: "2erTwo7", Persona: "网感强，爱调侃，不要句号",
+		GroupID: 1, MaxTokens: 5000,
+	})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "人设与说话风格") || !strings.Contains(system, "不要句号") {
+		t.Fatalf("system missing persona: %q", system)
+	}
+	plain := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, MaxTokens: 5000})
+	if strings.Contains(plain[0].Content.(string), "人设与说话风格") {
+		t.Fatal("empty persona must not add a section")
+	}
+}

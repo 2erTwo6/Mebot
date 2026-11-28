@@ -76,9 +76,8 @@ func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
 	defer engine.Close()
 
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
-	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
 	pm := int64(100)
-	msg := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "小明",
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "小明",
 		PlatformMessageID: &pm,
 		Parts:             []model.Part{{Type: model.PartAt, QQ: 999}, {Type: model.PartText, Text: " 你好"}}}
 	_, _, err = st.InsertMessageWithImages(ctx, msg, nil)
@@ -86,7 +85,7 @@ func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine.Submit(model.Trigger{
-		SessionID: s.ID, ConversationID: conv.ID, Reason: model.TriggerMention,
+		SessionID: s.ID, Reason: model.TriggerMention,
 		TriggerMessageID: 100, SenderID: 42, SenderName: "小明", GroupName: "g", SelfID: 999,
 		At: time.Now(),
 	}, 1, "g")
@@ -101,8 +100,8 @@ func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		max, _ := st.MaxMessageID(ctx, conv.ID)
-		msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 10)
+		max, _ := st.MaxMessageID(ctx, s.ID)
+		msgs, _ := st.ListMessagesUpTo(ctx, s.ID, max, 10)
 		if len(msgs) == 2 && msgs[1].Role == "assistant" {
 			if msgs[1].PlainText() != "收到啦" {
 				t.Fatalf("assistant = %q", msgs[1].PlainText())
@@ -138,9 +137,8 @@ func TestGroupTriggerReasons(t *testing.T) {
 	defer st.Close()
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
-	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
 	pm := int64(777)
-	assistant := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "assistant",
+	assistant := &model.Message{SessionID: s.ID, Role: "assistant",
 		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "bot"}}}
 	if _, _, err := st.InsertMessageWithImages(ctx, assistant, nil); err != nil {
 		t.Fatal(err)
@@ -228,20 +226,19 @@ func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
 	engine.Start(ctx)
 	defer engine.Close()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
-	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
-	first := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "a",
+	first := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
 		Parts: []model.Part{{Type: model.PartText, Text: "first message"}}}
 	if _, _, err := st.InsertMessageWithImages(ctx, first, nil); err != nil {
 		t.Fatal(err)
 	}
-	engine.Submit(model.Trigger{SessionID: s.ID, ConversationID: conv.ID, Reason: model.TriggerMention,
+	engine.Submit(model.Trigger{SessionID: s.ID, Reason: model.TriggerMention,
 		SenderName: "a", SelfID: 999}, 1, "g")
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("llm not called")
 	}
-	late := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "b",
+	late := &model.Message{SessionID: s.ID, Role: "user", SenderName: "b",
 		Parts: []model.Part{{Type: model.PartText, Text: "late message"}}}
 	if _, _, err := st.InsertMessageWithImages(ctx, late, nil); err != nil {
 		t.Fatal(err)
@@ -254,8 +251,8 @@ func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if max, _ := st.MaxMessageID(ctx, conv.ID); max > 0 {
-			msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 10)
+		if max, _ := st.MaxMessageID(ctx, s.ID); max > 0 {
+			msgs, _ := st.ListMessagesUpTo(ctx, s.ID, max, 10)
 			if len(msgs) >= 2 {
 				break
 			}

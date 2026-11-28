@@ -107,13 +107,8 @@ func (a *App) RunProactive(ctx context.Context) {
 					st.scheduleDay[sc.At] = day
 					mu.Unlock()
 					scheduled = true
-					conv, err := a.store.GetActiveConversation(ctx, session.ID)
-					if err != nil || conv == nil {
-						break
-					}
 					a.reply.Submit(model.Trigger{
 						SessionID:        session.ID,
-						ConversationID:   conv.ID,
 						Reason:           model.TriggerSchedule,
 						Hint:             sc.Hint,
 						GroupName:        session.DisplayName,
@@ -158,13 +153,8 @@ func (a *App) RunProactive(ctx context.Context) {
 				if skip {
 					continue
 				}
-				conv, err := a.store.GetActiveConversation(ctx, session.ID)
-				if err != nil || conv == nil {
-					continue
-				}
 				a.reply.Submit(model.Trigger{
 					SessionID:        session.ID,
-					ConversationID:   conv.ID,
 					Reason:           model.TriggerIdle,
 					GroupName:        session.DisplayName,
 					SelfID:           a.onebot.SelfID(),

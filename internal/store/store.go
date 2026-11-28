@@ -190,7 +190,7 @@ func (s *Store) EnsureSession(ctx context.Context, kind model.ChatKind, peerID i
 
 func (s *Store) GetSession(ctx context.Context, id string) (*model.Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, platform, kind, peer_id, display_name, active_conversation_id,
+		SELECT id, platform, kind, peer_id, display_name,
 		       last_message_at, last_bot_reply_at, created_at, updated_at
 		FROM sessions WHERE id = ?`, id)
 	return scanSession(row)
@@ -199,7 +199,7 @@ func (s *Store) GetSession(ctx context.Context, id string) (*model.Session, erro
 func scanSession(row interface{ Scan(...any) error }) (*model.Session, error) {
 	var v model.Session
 	err := row.Scan(&v.ID, &v.Platform, &v.Kind, &v.PeerID, &v.DisplayName,
-		&v.ActiveConversationID, &v.LastMessageAt, &v.LastBotReplyAt, &v.CreatedAt, &v.UpdatedAt)
+		&v.LastMessageAt, &v.LastBotReplyAt, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -213,7 +213,7 @@ func scanSession(row interface{ Scan(...any) error }) (*model.Session, error) {
 // when allow_all is enabled.
 func (s *Store) ListSessions(ctx context.Context, kind model.ChatKind) ([]model.Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, kind, peer_id, display_name, active_conversation_id,
+		SELECT id, platform, kind, peer_id, display_name,
 		       last_message_at, last_bot_reply_at, created_at, updated_at
 		FROM sessions WHERE kind = ? ORDER BY updated_at DESC`, string(kind))
 	if err != nil {
@@ -231,12 +231,6 @@ func (s *Store) ListSessions(ctx context.Context, kind model.ChatKind) ([]model.
 	return out, rows.Err()
 }
 
-func (s *Store) SetActiveConversation(ctx context.Context, sessionID, conversationID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`,
-		conversationID, NowMS(), sessionID)
-	return err
-}
-
 func (s *Store) TouchSessionMessage(ctx context.Context, sessionID string, at int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`, at, NowMS(), sessionID)
 	return err
@@ -248,190 +242,30 @@ func (s *Store) TouchSessionBotReply(ctx context.Context, sessionID string, at i
 }
 
 // ---------------------------------------------------------------------------
-// Conversations
+// Session history
 // ---------------------------------------------------------------------------
 
-func scanConversation(row interface{ Scan(...any) error }) (*model.Conversation, error) {
-	var v model.Conversation
-	err := row.Scan(&v.ID, &v.SessionID, &v.Kind, &v.Title, &v.CreatedAt, &v.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &v, nil
-}
-
-func (s *Store) GetConversation(ctx context.Context, id string) (*model.Conversation, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE id = ?`, id)
-	return scanConversation(row)
-}
-
-// EnsureGroupConversation returns the single conversation of a group session,
-// creating it (and setting it active) on first use.
-func (s *Store) EnsureGroupConversation(ctx context.Context, sessionID, title string) (*model.Conversation, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	row := tx.QueryRowContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE session_id = ? AND kind = 'group'`, sessionID)
-	conv, err := scanConversation(row)
-	if err != nil {
-		return nil, err
-	}
-	if conv != nil {
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return conv, nil
-	}
-	now := NowMS()
-	conv = &model.Conversation{ID: newID(), SessionID: sessionID, Kind: model.ChatGroup, Title: title, CreatedAt: now, UpdatedAt: now}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO conversations(id, session_id, kind, title, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-		conv.ID, conv.SessionID, conv.Kind, conv.Title, conv.CreatedAt, conv.UpdatedAt); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, conv.ID, now, sessionID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return conv, nil
-}
-
-// CreatePrivateConversation creates a new private conversation and makes it
-// the session's active conversation.
-func (s *Store) CreatePrivateConversation(ctx context.Context, sessionID, title string) (*model.Conversation, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := NowMS()
-	conv := &model.Conversation{ID: newID(), SessionID: sessionID, Kind: model.ChatPrivate, Title: title, CreatedAt: now, UpdatedAt: now}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO conversations(id, session_id, kind, title, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-		conv.ID, conv.SessionID, conv.Kind, conv.Title, conv.CreatedAt, conv.UpdatedAt); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, conv.ID, now, sessionID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return conv, nil
-}
-
-// GetActiveConversation returns the conversation currently selected by the
-// session, or nil when none exists.
-func (s *Store) GetActiveConversation(ctx context.Context, sessionID string) (*model.Conversation, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT c.id, c.session_id, c.kind, c.title, c.created_at, c.updated_at
-		FROM conversations c
-		JOIN sessions s ON s.active_conversation_id = c.id
-		WHERE s.id = ?`, sessionID)
-	return scanConversation(row)
-}
-
-func (s *Store) ListConversations(ctx context.Context, sessionID string) ([]model.Conversation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, session_id, kind, title, created_at, updated_at FROM conversations WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []model.Conversation
-	for rows.Next() {
-		c, err := scanConversation(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *c)
-	}
-	return out, rows.Err()
-}
-
-// DeleteConversation removes a conversation and, if it was active, selects the
-// newest remaining conversation (possibly none).
-func (s *Store) DeleteConversation(ctx context.Context, sessionID, conversationID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND session_id = ?`, conversationID, sessionID); err != nil {
-		return err
-	}
-	var active string
-	if err := tx.QueryRowContext(ctx, `SELECT active_conversation_id FROM sessions WHERE id = ?`, sessionID).Scan(&active); err != nil {
-		return err
-	}
-	if active == conversationID {
-		var next string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM conversations WHERE session_id = ? ORDER BY updated_at DESC, created_at DESC LIMIT 1`, sessionID).Scan(&next)
-		if errors.Is(err, sql.ErrNoRows) {
-			next = ""
-		} else if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET active_conversation_id = ?, updated_at = ? WHERE id = ?`, next, NowMS(), sessionID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// ClearConversationUpTo deletes messages with id <= maxID. This is used by
-// /clear after capturing a boundary, so messages sent after the command are
-// not accidentally removed while the command waits behind a generation.
-func (s *Store) ClearConversationUpTo(ctx context.Context, conversationID string, maxID int64) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ? AND id <= ?`, conversationID, maxID)
+// ClearSessionUpTo deletes messages with id <= maxID. This is used by /clear
+// after capturing a boundary, so messages sent after the command are not
+// accidentally removed while the command waits behind a generation.
+func (s *Store) ClearSessionUpTo(ctx context.Context, sessionID string, maxID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND id <= ?`, sessionID, maxID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, NowMS(), conversationID); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
 	return n, nil
 }
 
-// ClearConversation deletes all messages (and image links) in a conversation,
-// keeping the conversation row itself. This is the group "清空对话" operation.
-func (s *Store) ClearConversation(ctx context.Context, conversationID string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ?`, conversationID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, NowMS(), conversationID); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return n, nil
+// ClearSession deletes the entire message history of one session.
+func (s *Store) ClearSession(ctx context.Context, sessionID string) (int64, error) {
+	return s.ClearSessionUpTo(ctx, sessionID, int64(^uint64(0)>>1))
 }
 
-func (s *Store) MaxMessageID(ctx context.Context, conversationID string) (int64, error) {
+// MaxMessageID returns the newest message id of a session (0 when empty).
+func (s *Store) MaxMessageID(ctx context.Context, sessionID string) (int64, error) {
 	var max sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&max)
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE session_id = ?`, sessionID).Scan(&max)
 	if err != nil {
 		return 0, err
 	}
@@ -441,9 +275,10 @@ func (s *Store) MaxMessageID(ctx context.Context, conversationID string) (int64,
 	return 0, nil
 }
 
-func (s *Store) CountMessages(ctx context.Context, conversationID string) (int64, error) {
+// CountMessages returns how many messages a session has.
+func (s *Store) CountMessages(ctx context.Context, sessionID string) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE session_id = ?`, sessionID).Scan(&n)
 	return n, err
 }
 
@@ -451,7 +286,7 @@ func (s *Store) CountMessages(ctx context.Context, conversationID string) (int64
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw`
+const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
@@ -460,7 +295,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 		platformID sql.NullInt64
 		content    string
 	)
-	err := row.Scan(&v.ID, &v.SessionID, &v.ConversationID, &v.Role, &senderID, &v.SenderName,
+	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName,
 		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -506,15 +341,15 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	var res sql.Result
 	if msg.PlatformMessageID != nil {
 		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-			(session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
-			VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			msg.SessionID, msg.ConversationID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
+			VALUES(?,?,?,?,?,?,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
 			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw)
 	} else {
 		res, err = tx.ExecContext(ctx, `INSERT INTO messages
-			(session_id, conversation_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
-			VALUES(?,?,?,?,?,?,NULL,?,?,?)`,
-			msg.SessionID, msg.ConversationID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw)
+			VALUES(?,?,?,?,?,NULL,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
 			string(content), msg.EventTime, msg.CreatedAt, msg.Raw)
 	}
 	if err != nil {
@@ -556,9 +391,6 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`, msg.EventTime, now, msg.SessionID); err != nil {
 		return 0, false, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, now, msg.ConversationID); err != nil {
-		return 0, false, err
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
@@ -589,9 +421,9 @@ func (s *Store) GetMessageByPlatformID(ctx context.Context, sessionID string, pl
 
 // ListMessagesUpTo returns up to limit messages with id <= maxID, oldest first.
 // limit <= 0 means no explicit cap (callers should pass one).
-func (s *Store) ListMessagesUpTo(ctx context.Context, conversationID string, maxID int64, limit int) ([]model.Message, error) {
-	query := `SELECT ` + messageColumns + ` FROM messages WHERE conversation_id = ? AND id <= ? ORDER BY id DESC`
-	args := []any{conversationID, maxID}
+func (s *Store) ListMessagesUpTo(ctx context.Context, sessionID string, maxID int64, limit int) ([]model.Message, error) {
+	query := `SELECT ` + messageColumns + ` FROM messages WHERE session_id = ? AND id <= ? ORDER BY id DESC`
+	args := []any{sessionID, maxID}
 	if limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, limit)
@@ -845,14 +677,14 @@ func (s *Store) ListImagesByIDs(ctx context.Context, ids []string) (map[string]m
 // Tasks
 // ---------------------------------------------------------------------------
 
-const taskColumns = `id, session_id, conversation_id, title, instructions, status, result, error, artifacts,
-	created_at, started_at, finished_at, delivered_at, delivery_error`
+const taskColumns = `id, session_id, title, instructions, status, result, error, artifacts,
+	created_at, started_at, finished_at`
 
 func scanTask(row interface{ Scan(...any) error }) (*model.Task, error) {
 	var v model.Task
 	var artifacts string
-	err := row.Scan(&v.ID, &v.SessionID, &v.ConversationID, &v.Title, &v.Instructions, &v.Status,
-		&v.Result, &v.Error, &artifacts, &v.CreatedAt, &v.StartedAt, &v.FinishedAt, &v.DeliveredAt, &v.DeliveryError)
+	err := row.Scan(&v.ID, &v.SessionID, &v.Title, &v.Instructions, &v.Status,
+		&v.Result, &v.Error, &artifacts, &v.CreatedAt, &v.StartedAt, &v.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -865,25 +697,25 @@ func scanTask(row interface{ Scan(...any) error }) (*model.Task, error) {
 	return &v, nil
 }
 
+// CreateTask inserts a task that is already running: dispatch only succeeds
+// while a worker slot is free, so there is no queued state.
 func (s *Store) CreateTask(ctx context.Context, t *model.Task) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = NowMS()
 	}
 	if t.Status == "" {
-		t.Status = model.TaskQueued
+		t.Status = model.TaskRunning
+	}
+	if t.StartedAt == 0 {
+		t.StartedAt = t.CreatedAt
 	}
 	if t.Artifacts == nil {
 		t.Artifacts = []string{}
 	}
 	artifacts, _ := json.Marshal(t.Artifacts)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id, session_id, conversation_id, title, instructions, status, artifacts, created_at, started_at)
-		VALUES(?,?,?,?,?,?,?,?,0)`,
-		t.ID, t.SessionID, t.ConversationID, t.Title, t.Instructions, t.Status, string(artifacts), t.CreatedAt)
-	return err
-}
-
-func (s *Store) StartTask(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'running', started_at = ? WHERE id = ?`, NowMS(), id)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id, session_id, title, instructions, status, artifacts, created_at, started_at)
+		VALUES(?,?,?,?,?,?,?,?)`,
+		t.ID, t.SessionID, t.Title, t.Instructions, t.Status, string(artifacts), t.CreatedAt, t.StartedAt)
 	return err
 }
 
@@ -902,11 +734,13 @@ func (s *Store) GetTask(ctx context.Context, id string) (*model.Task, error) {
 	return scanTask(row)
 }
 
+// ListTasks returns running tasks first, then the newest finished/revoked ones.
 func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
 	if limit <= 0 {
-		limit = 20
+		limit = 5
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`, sessionID, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE session_id = ?
+		ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT ?`, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -922,43 +756,17 @@ func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]m
 	return out, rows.Err()
 }
 
-func (s *Store) ListUndeliveredTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
-	if limit <= 0 {
-		limit = 10
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks
-		WHERE session_id = ? AND status IN ('succeeded','failed','cancelled','interrupted') AND delivered_at = 0
-		ORDER BY finished_at DESC LIMIT ?`, sessionID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []model.Task
-	for rows.Next() {
-		t, err := scanTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *t)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) MarkTaskDelivered(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET delivered_at = ?, delivery_error = '' WHERE id = ?`, NowMS(), id)
-	return err
-}
-
-func (s *Store) SetTaskDeliveryError(ctx context.Context, id, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET delivery_error = ? WHERE id = ?`, reason, id)
-	return err
+// CountRunningTasks counts tasks that currently hold a worker slot.
+func (s *Store) CountRunningTasks(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE status = 'running'`).Scan(&n)
+	return n, err
 }
 
 // MarkRunningTasksInterrupted is called at startup: worker goroutines do not
-// survive a restart, so non-terminal tasks are marked interrupted rather than
-// silently disappearing.
+// survive a restart, so tasks that were running are closed with an error.
 func (s *Store) MarkRunningTasksInterrupted(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'interrupted', error = 'mebot restarted before the task finished', finished_at = ? WHERE status IN ('queued','running')`, NowMS())
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'finished', error = 'mebot restarted before the task finished', finished_at = ? WHERE status = 'running'`, NowMS())
 	if err != nil {
 		return 0, err
 	}
@@ -979,4 +787,14 @@ func (s *Store) FinishAgentRun(ctx context.Context, id, status, transcript, errT
 	_, err := s.db.ExecContext(ctx, `UPDATE agent_runs SET status = ?, transcript = ?, error = ?, input_tokens = ?, output_tokens = ?, finished_at = ? WHERE id = ?`,
 		status, transcript, errText, in, out, NowMS(), id)
 	return err
+}
+
+// LatestAgentRunTranscript returns the newest stored transcript for a task.
+func (s *Store) LatestAgentRunTranscript(ctx context.Context, taskID string) (string, error) {
+	var transcript string
+	err := s.db.QueryRowContext(ctx, `SELECT transcript FROM agent_runs WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, taskID).Scan(&transcript)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return transcript, err
 }

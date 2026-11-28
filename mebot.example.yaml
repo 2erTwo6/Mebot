@@ -3,6 +3,8 @@
 
 owner_qq: 10001          # 只允许这个 QQ 私聊机器人，也是群命令的唯一管理员
 bot_name: Mebot
+# persona 会追加到群聊系统提示末尾，用来固定人设和口吻；留空使用默认群友语气。
+persona: ""
 timezone: Asia/Shanghai
 data_dir: ./data         # SQLite、图片、worker 工作区都在这里
 
@@ -95,12 +97,19 @@ image:
 
 agent:
   workspace: ./data/workspace
-  max_parallel_tasks: 2
-  max_steps: 30
-  task_timeout: 20m
-  shell_timeout: 120s
+  # 交付文件的共享目录：Mebot 把文件复制到这里，再让 SnowLuma 从挂载点读取。
+  # 需要在 SnowLuma 的 docker-compose 里把 ./data/outbox 挂到 outbox_mount。
+  outbox: ./data/outbox
+  outbox_mount: /outbox
+  # 同时是后台 worker 的并发槽位：满了 dispatch 会直接报忙。
+  max_parallel_tasks: 5
+  max_steps: 40
+  task_timeout: 30m
+  ask_timeout: 30m
+  revoke_steps: 8
+  frontdesk_bash_timeout: 120s
   max_output_bytes: 32768
-  max_tasks_per_user: 10
+  max_file_bytes: 20971520
 
 log:
   level: info            # debug | info | warn | error

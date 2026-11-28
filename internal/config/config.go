@@ -50,6 +50,7 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 type Config struct {
 	OwnerQQ  int64        `yaml:"owner_qq"`
 	BotName  string       `yaml:"bot_name"`
+	Persona  string       `yaml:"persona"`
 	Timezone string       `yaml:"timezone"`
 	DataDir  string       `yaml:"data_dir"`
 	OneBot   OneBotConfig `yaml:"onebot"`
@@ -174,15 +175,21 @@ type DedupConfig struct {
 	Candidates    int      `yaml:"candidates"`
 }
 
-// AgentConfig controls the private worker runtime.
+// AgentConfig controls the private frontdesk/worker runtime.
 type AgentConfig struct {
-	Workspace        string   `yaml:"workspace"`
-	MaxParallelTasks int      `yaml:"max_parallel_tasks"`
-	MaxSteps         int      `yaml:"max_steps"`
-	TaskTimeout      Duration `yaml:"task_timeout"`
-	ShellTimeout     Duration `yaml:"shell_timeout"`
-	MaxOutputBytes   int      `yaml:"max_output_bytes"`
-	MaxTasksPerUser  int      `yaml:"max_tasks_per_user"`
+	Workspace   string `yaml:"workspace"`
+	Outbox      string `yaml:"outbox"`
+	OutboxMount string `yaml:"outbox_mount"`
+	// MaxParallelTasks is also the number of worker slots; dispatch fails
+	// while all of them are busy.
+	MaxParallelTasks     int      `yaml:"max_parallel_tasks"`
+	MaxSteps             int      `yaml:"max_steps"`
+	TaskTimeout          Duration `yaml:"task_timeout"`
+	AskTimeout           Duration `yaml:"ask_timeout"`
+	RevokeSteps          int      `yaml:"revoke_steps"`
+	FrontdeskBashTimeout Duration `yaml:"frontdesk_bash_timeout"`
+	MaxOutputBytes       int      `yaml:"max_output_bytes"`
+	MaxFileBytes         int64    `yaml:"max_file_bytes"`
 }
 
 // LogConfig controls slog output.
@@ -230,6 +237,9 @@ func Parse(raw []byte, dir string) (*Config, error) {
 	}
 	if !filepath.IsAbs(cfg.Agent.Workspace) {
 		cfg.Agent.Workspace = filepath.Join(dir, cfg.Agent.Workspace)
+	}
+	if !filepath.IsAbs(cfg.Agent.Outbox) {
+		cfg.Agent.Outbox = filepath.Join(dir, cfg.Agent.Outbox)
 	}
 	// Private endpoints inherit the group endpoint when omitted.
 	inheritEndpoint(&cfg.LLM.Private.Orchestrator, cfg.LLM.Group)
@@ -349,13 +359,17 @@ func defaults() *Config {
 			},
 		},
 		Agent: AgentConfig{
-			Workspace:        "./data/workspace",
-			MaxParallelTasks: 2,
-			MaxSteps:         30,
-			TaskTimeout:      Duration(20 * time.Minute),
-			ShellTimeout:     Duration(120 * time.Second),
-			MaxOutputBytes:   32768,
-			MaxTasksPerUser:  10,
+			Workspace:            "./data/workspace",
+			Outbox:               "./data/outbox",
+			OutboxMount:          "/outbox",
+			MaxParallelTasks:     5,
+			MaxSteps:             40,
+			TaskTimeout:          Duration(30 * time.Minute),
+			AskTimeout:           Duration(30 * time.Minute),
+			RevokeSteps:          8,
+			FrontdeskBashTimeout: Duration(120 * time.Second),
+			MaxOutputBytes:       32768,
+			MaxFileBytes:         20 << 20,
 		},
 		Log: LogConfig{Level: "info", Format: "text"},
 	}
@@ -370,6 +384,7 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.BotName) == "" {
 		c.BotName = "Mebot"
 	}
+	c.Persona = strings.TrimSpace(c.Persona)
 	if c.OneBot.Listen == "" {
 		return fmt.Errorf("onebot.listen is required")
 	}
@@ -440,22 +455,34 @@ func (c *Config) Validate() error {
 		c.Image.Caption.VisionMaxEdge = 1568
 	}
 	if c.Agent.MaxParallelTasks <= 0 {
-		c.Agent.MaxParallelTasks = 2
+		c.Agent.MaxParallelTasks = 5
 	}
 	if c.Agent.MaxSteps <= 0 {
-		c.Agent.MaxSteps = 30
+		c.Agent.MaxSteps = 40
 	}
 	if c.Agent.TaskTimeout <= 0 {
-		c.Agent.TaskTimeout = Duration(20 * time.Minute)
+		c.Agent.TaskTimeout = Duration(30 * time.Minute)
 	}
-	if c.Agent.ShellTimeout <= 0 {
-		c.Agent.ShellTimeout = Duration(120 * time.Second)
+	if c.Agent.AskTimeout <= 0 {
+		c.Agent.AskTimeout = Duration(30 * time.Minute)
+	}
+	if c.Agent.RevokeSteps <= 0 {
+		c.Agent.RevokeSteps = 8
+	}
+	if c.Agent.FrontdeskBashTimeout <= 0 {
+		c.Agent.FrontdeskBashTimeout = Duration(120 * time.Second)
 	}
 	if c.Agent.MaxOutputBytes <= 0 {
 		c.Agent.MaxOutputBytes = 32768
 	}
-	if c.Agent.MaxTasksPerUser <= 0 {
-		c.Agent.MaxTasksPerUser = 10
+	if c.Agent.MaxFileBytes <= 0 {
+		c.Agent.MaxFileBytes = 20 << 20
+	}
+	if c.Agent.Outbox == "" {
+		c.Agent.Outbox = filepath.Join(c.DataDir, "outbox")
+	}
+	if c.Agent.OutboxMount == "" {
+		c.Agent.OutboxMount = "/outbox"
 	}
 	if c.Log.Level == "" {
 		c.Log.Level = "info"

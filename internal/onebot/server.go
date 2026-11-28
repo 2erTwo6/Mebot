@@ -328,6 +328,24 @@ func (s *Server) SendPrivate(ctx context.Context, userID int64, message []Segmen
 	return parseMessageID(data)
 }
 
+// UploadPrivateFile uploads a file to the protocol side and sends it to a
+// friend. path is a path visible to the protocol implementation (for example
+// the container path of a mounted outbox), name is the displayed file name.
+func (s *Server) UploadPrivateFile(ctx context.Context, userID int64, path, name string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	_, err := s.Call(ctx, "upload_private_file", map[string]any{
+		"user_id":     userID,
+		"file":        "file://" + path,
+		"name":        name,
+		"upload_file": true,
+	})
+	return err
+}
+
 // GetMessage fetches a message, used to refresh expired image URLs.
 func (s *Server) GetMessage(ctx context.Context, messageID int64) (json.RawMessage, error) {
 	if ctx == nil {

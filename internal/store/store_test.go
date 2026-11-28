@@ -17,65 +17,22 @@ func openTest(t *testing.T) *Store {
 	return st
 }
 
-func TestGroupConversationIsSingleton(t *testing.T) {
+func TestSessionIsSingleton(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()
-	s, err := st.EnsureSession(ctx, model.ChatGroup, 10001, "测试群")
+	s1, err := st.EnsureSession(ctx, model.ChatGroup, 10001, "测试群")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c1, err := st.EnsureGroupConversation(ctx, s.ID, "测试群")
+	s2, err := st.EnsureSession(ctx, model.ChatGroup, 10001, "改名后的群")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2, err := st.EnsureGroupConversation(ctx, s.ID, "测试群")
-	if err != nil {
-		t.Fatal(err)
+	if s1.ID != s2.ID {
+		t.Fatalf("expected same session, got %s and %s", s1.ID, s2.ID)
 	}
-	if c1.ID != c2.ID {
-		t.Fatalf("expected same conversation, got %s and %s", c1.ID, c2.ID)
-	}
-	// The partial unique index must reject a second group conversation even if
-	// application code tries to insert one directly.
-	_, err = st.db.Exec(`INSERT INTO conversations(id, session_id, kind, title, created_at, updated_at)
-		VALUES('second', ?, 'group', 'x', 1, 1)`, s.ID)
-	if err == nil {
-		t.Fatal("expected unique group conversation violation")
-	}
-}
-
-func TestPrivateConversations(t *testing.T) {
-	st := openTest(t)
-	ctx := context.Background()
-	s, err := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c1, err := st.CreatePrivateConversation(ctx, s.ID, "one")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c2, err := st.CreatePrivateConversation(ctx, s.ID, "two")
-	if err != nil {
-		t.Fatal(err)
-	}
-	active, err := st.GetActiveConversation(ctx, s.ID)
-	if err != nil || active == nil || active.ID != c2.ID {
-		t.Fatalf("active = %#v, err=%v", active, err)
-	}
-	list, err := st.ListConversations(ctx, s.ID)
-	if err != nil || len(list) != 2 {
-		t.Fatalf("list = %d, err=%v", len(list), err)
-	}
-	if err := st.SetActiveConversation(ctx, s.ID, c1.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.DeleteConversation(ctx, s.ID, c1.ID); err != nil {
-		t.Fatal(err)
-	}
-	active, err = st.GetActiveConversation(ctx, s.ID)
-	if err != nil || active == nil || active.ID != c2.ID {
-		t.Fatalf("after delete active = %#v, err=%v", active, err)
+	if s2.DisplayName != "改名后的群" {
+		t.Fatalf("display name = %q", s2.DisplayName)
 	}
 }
 
@@ -83,16 +40,15 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 7, "g")
-	c, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
 
-	m1 := &model.Message{SessionID: s.ID, ConversationID: c.ID, Role: "user", SenderName: "a",
+	m1 := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
 		Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
 	id1, inserted, err := st.InsertMessageWithImages(ctx, m1, nil)
 	if err != nil || !inserted {
 		t.Fatalf("insert1 id=%d inserted=%v err=%v", id1, inserted, err)
 	}
 	pm := int64(12345)
-	m2 := &model.Message{SessionID: s.ID, ConversationID: c.ID, Role: "user", SenderName: "b",
+	m2 := &model.Message{SessionID: s.ID, Role: "user", SenderName: "b",
 		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "world"}}}
 	if _, inserted, err := st.InsertMessageWithImages(ctx, m2, nil); err != nil || !inserted {
 		t.Fatalf("insert2 inserted=%v err=%v", inserted, err)
@@ -101,32 +57,60 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	if _, inserted, err := st.InsertMessageWithImages(ctx, m2, nil); err != nil || inserted {
 		t.Fatalf("duplicate inserted=%v err=%v", inserted, err)
 	}
-	max, err := st.MaxMessageID(ctx, c.ID)
+	max, err := st.MaxMessageID(ctx, s.ID)
 	if err != nil || max < id1 {
 		t.Fatalf("max=%d err=%v", max, err)
 	}
-	msgs, err := st.ListMessagesUpTo(ctx, c.ID, max, 10)
+	msgs, err := st.ListMessagesUpTo(ctx, s.ID, max, 10)
 	if err != nil || len(msgs) != 2 {
 		t.Fatalf("messages=%d err=%v", len(msgs), err)
 	}
 	if msgs[0].ID >= msgs[1].ID {
 		t.Fatal("messages not ascending")
 	}
-	n, err := st.ClearConversationUpTo(ctx, c.ID, msgs[0].ID)
+	n, err := st.ClearSessionUpTo(ctx, s.ID, msgs[0].ID)
 	if err != nil || n != 1 {
 		t.Fatalf("clear up to n=%d err=%v", n, err)
 	}
-	remaining, _ := st.ListMessagesUpTo(ctx, c.ID, max, 10)
+	remaining, _ := st.ListMessagesUpTo(ctx, s.ID, max, 10)
 	if len(remaining) != 1 || remaining[0].ID != msgs[1].ID {
 		t.Fatalf("remaining = %#v", remaining)
 	}
-	n, err = st.ClearConversation(ctx, c.ID)
+	n, err = st.ClearSession(ctx, s.ID)
 	if err != nil || n != 1 {
 		t.Fatalf("clear n=%d err=%v", n, err)
 	}
-	msgs, _ = st.ListMessagesUpTo(ctx, c.ID, max, 10)
+	msgs, _ = st.ListMessagesUpTo(ctx, s.ID, max, 10)
 	if len(msgs) != 0 {
 		t.Fatalf("messages after clear=%d", len(msgs))
+	}
+}
+
+func TestTaskOrderingAndCounts(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	t1 := &model.Task{ID: "task-1", SessionID: s.ID, Title: "old finished", Status: model.TaskFinished, CreatedAt: 100}
+	t2 := &model.Task{ID: "task-2", SessionID: s.ID, Title: "running", Status: model.TaskRunning, CreatedAt: 200}
+	t3 := &model.Task{ID: "task-3", SessionID: s.ID, Title: "new finished", Status: model.TaskFinished, CreatedAt: 300}
+	for _, task := range []*model.Task{t1, t2, t3} {
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := st.ListTasks(ctx, s.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].ID != "task-2" {
+		t.Fatalf("running task should sort first: %#v", list)
+	}
+	if list[1].ID != "task-3" || list[2].ID != "task-1" {
+		t.Fatalf("finished tasks should be newest first: %#v", list)
+	}
+	n, err := st.CountRunningTasks(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("running count = %d, err=%v", n, err)
 	}
 }
 
@@ -134,9 +118,8 @@ func TestImageAssetsAndLinks(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 8, "g")
-	c, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
 	asset := model.ImageAsset{ID: "img-1", SourceURL: "https://example.com/a.jpg"}
-	msg := &model.Message{SessionID: s.ID, ConversationID: c.ID, Role: "user",
+	msg := &model.Message{SessionID: s.ID, Role: "user",
 		Parts: []model.Part{{Type: model.PartImage, ImageID: "img-1"}}}
 	id, inserted, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{asset})
 	if err != nil || !inserted {

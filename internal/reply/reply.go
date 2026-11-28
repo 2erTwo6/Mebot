@@ -45,14 +45,13 @@ type request struct {
 }
 
 type groupWorker struct {
-	engine         *Engine
-	sessionID      string
-	conversationID string
-	groupID        int64
-	groupName      string
-	ch             chan request
-	mu             sync.Mutex
-	lastReply      time.Time
+	engine    *Engine
+	sessionID string
+	groupID   int64
+	groupName string
+	ch        chan request
+	mu        sync.Mutex
+	lastReply time.Time
 }
 
 // New creates a group reply engine.
@@ -89,7 +88,7 @@ func (e *Engine) Close() {
 // Submit enqueues a group trigger. It is safe to call from the ingest
 // goroutine and coalesces bursts in the group worker.
 func (e *Engine) Submit(t model.Trigger, groupID int64, groupName string) {
-	w := e.worker(t.SessionID, t.ConversationID, groupID, groupName)
+	w := e.worker(t.SessionID, groupID, groupName)
 	if w == nil {
 		return
 	}
@@ -102,8 +101,8 @@ func (e *Engine) Submit(t model.Trigger, groupID int64, groupName string) {
 
 // SubmitControl enqueues a conversation-mutating control operation (such as
 // /clear) behind any in-flight generation for this group.
-func (e *Engine) SubmitControl(sessionID, conversationID string, groupID int64, groupName string, fn func(context.Context) error) {
-	w := e.worker(sessionID, conversationID, groupID, groupName)
+func (e *Engine) SubmitControl(sessionID string, groupID int64, groupName string, fn func(context.Context) error) {
+	w := e.worker(sessionID, groupID, groupName)
 	if w == nil {
 		return
 	}
@@ -114,7 +113,7 @@ func (e *Engine) SubmitControl(sessionID, conversationID string, groupID int64, 
 	}
 }
 
-func (e *Engine) worker(sessionID, conversationID string, groupID int64, groupName string) *groupWorker {
+func (e *Engine) worker(sessionID string, groupID int64, groupName string) *groupWorker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -122,9 +121,6 @@ func (e *Engine) worker(sessionID, conversationID string, groupID int64, groupNa
 	}
 	if w, ok := e.workers[sessionID]; ok {
 		w.mu.Lock()
-		if conversationID != "" {
-			w.conversationID = conversationID
-		}
 		if groupName != "" {
 			w.groupName = groupName
 		}
@@ -132,12 +128,11 @@ func (e *Engine) worker(sessionID, conversationID string, groupID int64, groupNa
 		return w
 	}
 	w := &groupWorker{
-		engine:         e,
-		sessionID:      sessionID,
-		conversationID: conversationID,
-		groupID:        groupID,
-		groupName:      groupName,
-		ch:             make(chan request, 32),
+		engine:    e,
+		sessionID: sessionID,
+		groupID:   groupID,
+		groupName: groupName,
+		ch:        make(chan request, 32),
 	}
 	e.workers[sessionID] = w
 	e.wg.Add(1)
@@ -235,20 +230,16 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		}
 	}
 	w.mu.Lock()
-	conversationID := w.conversationID
 	groupName := w.groupName
 	w.mu.Unlock()
-	if conversationID == "" {
-		return
-	}
-	maxID, err := w.engine.store.MaxMessageID(w.engine.ctx, conversationID)
+	maxID, err := w.engine.store.MaxMessageID(w.engine.ctx, w.sessionID)
 	if err != nil || maxID == 0 {
 		if err != nil {
 			w.engine.log.Error("snapshot max message id", "err", err)
 		}
 		return
 	}
-	messages, err := w.engine.store.ListMessagesUpTo(w.engine.ctx, conversationID, maxID, w.engine.cfg.Groups.Context.MaxMessages)
+	messages, err := w.engine.store.ListMessagesUpTo(w.engine.ctx, w.sessionID, maxID, w.engine.cfg.Groups.Context.MaxMessages)
 	if err != nil {
 		w.engine.log.Error("load snapshot", "err", err)
 		return
@@ -260,6 +251,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	}
 	promptMessages := prompt.BuildGroup(messages, prompt.GroupOptions{
 		BotName:        w.engine.cfg.BotName,
+		Persona:        w.engine.cfg.Persona,
 		GroupName:      groupName,
 		GroupID:        w.groupID,
 		SelfID:         t.SelfID,
@@ -285,7 +277,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if text == "" {
 		return
 	}
-	if !w.send(text, t, conversationID) {
+	if !w.send(text, t) {
 		return
 	}
 	w.mu.Lock()
@@ -293,7 +285,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	w.mu.Unlock()
 }
 
-func (w *groupWorker) send(text string, t *model.Trigger, conversationID string) bool {
+func (w *groupWorker) send(text string, t *model.Trigger) bool {
 	parts := []string{text}
 	if len(text) > 3500 {
 		parts = splitText(text, 3500)
@@ -320,7 +312,6 @@ func (w *groupWorker) send(text string, t *model.Trigger, conversationID string)
 		}
 		msg := &model.Message{
 			SessionID:         w.sessionID,
-			ConversationID:    conversationID,
 			Role:              "assistant",
 			SenderName:        w.engine.cfg.BotName,
 			Parts:             []model.Part{{Type: model.PartText, Text: part}},
