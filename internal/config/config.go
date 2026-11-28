@@ -106,13 +106,21 @@ type ContextConfig struct {
 
 // ProactiveConfig controls optional idle-time group participation.
 type ProactiveConfig struct {
-	Enabled       bool     `yaml:"enabled"`
-	CheckInterval Duration `yaml:"check_interval"`
-	ActiveWindow  string   `yaml:"active_window"`
-	MinRecent     Duration `yaml:"min_recent"`
-	Cooldown      Duration `yaml:"cooldown"`
-	Probability   float64  `yaml:"probability"`
-	DailyCap      int      `yaml:"daily_cap"`
+	Enabled       bool             `yaml:"enabled"`
+	CheckInterval Duration         `yaml:"check_interval"`
+	ActiveWindow  string           `yaml:"active_window"`
+	MinRecent     Duration         `yaml:"min_recent"`
+	Cooldown      Duration         `yaml:"cooldown"`
+	Probability   float64          `yaml:"probability"`
+	DailyCap      int              `yaml:"daily_cap"`
+	Schedules     []ScheduleConfig `yaml:"schedules"`
+}
+
+// ScheduleConfig is a daily wall-clock proactive trigger for every allowed
+// group. The model can still answer <silent/>.
+type ScheduleConfig struct {
+	At   string `yaml:"at"`
+	Hint string `yaml:"hint"`
 }
 
 // LLMConfig holds the models used for each role.
@@ -410,6 +418,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Groups.Proactive.DailyCap < 0 {
 		return fmt.Errorf("groups.proactive.daily_cap must not be negative")
+	}
+	for i := range c.Groups.Proactive.Schedules {
+		at := strings.TrimSpace(c.Groups.Proactive.Schedules[i].At)
+		if _, err := time.Parse("15:04", at); err != nil {
+			return fmt.Errorf("groups.proactive.schedules[%d].at must be HH:MM: %w", i, err)
+		}
+		c.Groups.Proactive.Schedules[i].At = at
 	}
 	if c.Image.MaxBytes <= 0 {
 		c.Image.MaxBytes = 20 << 20

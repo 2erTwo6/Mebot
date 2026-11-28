@@ -85,7 +85,7 @@ go run ./cmd/mebot -config mebot.yaml
   - 群模型支持视觉：直接把原图发给模型；
   - 不支持视觉：使用 `[图片: 转述处理中]` 占位；
   - 已完成的转述优先使用文本描述，节省 token。
-- 主动接话默认关闭；可在 `groups.proactive` 打开空闲概率触发，模型可输出 `<silent/>` 保持沉默。
+- 主动接话默认关闭；可在 `groups.proactive` 打开空闲概率触发，或配置每天固定时刻的 `schedules`，模型可输出 `<silent/>` 保持沉默。
 
 群命令（仅 `owner_qq`）：
 

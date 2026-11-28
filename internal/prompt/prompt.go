@@ -135,7 +135,13 @@ func triggerHint(t model.Trigger, selfID int64) string {
 			hint = "消息命中了关键词"
 		}
 		return fmt.Sprintf("[系统提示：%s，请自然地接话；如果没必要说话，只输出 <silent/>。]", hint)
-	case model.TriggerSchedule, model.TriggerIdle:
+	case model.TriggerSchedule:
+		hint := strings.TrimSpace(t.Hint)
+		if hint == "" {
+			hint = "这是预定的主动发言时间"
+		}
+		return "[系统提示：" + hint + "。结合群聊上下文自然地说一句；如果此刻不适合说话，只输出 <silent/>。]"
+	case model.TriggerIdle:
 		return "[系统提示：这是一次主动发言机会。结合群聊上下文，如果此刻适合说话就自然地说一句；如果不适合，只输出 <silent/>。]"
 	case model.TriggerManual:
 		return "[系统提示：你被手动唤醒，请结合上下文回复。]"

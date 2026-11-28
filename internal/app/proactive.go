@@ -12,9 +12,10 @@ import (
 )
 
 type proactiveState struct {
-	day   string
-	count int
-	last  time.Time
+	day         string
+	count       int
+	last        time.Time
+	scheduleDay map[string]string
 }
 
 // RunProactive periodically considers a low-frequency idle group message. It
@@ -83,6 +84,49 @@ func (a *App) RunProactive(ctx context.Context) {
 				if session.LastMessageAt == 0 {
 					continue
 				}
+				day := now.Format("2006-01-02")
+				clock := now.Format("15:04")
+				scheduled := false
+				for _, sc := range pc.Schedules {
+					if sc.At != clock {
+						continue
+					}
+					mu.Lock()
+					st := states[session.ID]
+					if st == nil {
+						st = &proactiveState{}
+						states[session.ID] = st
+					}
+					if st.scheduleDay == nil {
+						st.scheduleDay = make(map[string]string)
+					}
+					if st.scheduleDay[sc.At] == day {
+						mu.Unlock()
+						continue
+					}
+					st.scheduleDay[sc.At] = day
+					mu.Unlock()
+					scheduled = true
+					conv, err := a.store.GetActiveConversation(ctx, session.ID)
+					if err != nil || conv == nil {
+						break
+					}
+					a.reply.Submit(model.Trigger{
+						SessionID:        session.ID,
+						ConversationID:   conv.ID,
+						Reason:           model.TriggerSchedule,
+						Hint:             sc.Hint,
+						GroupName:        session.DisplayName,
+						SelfID:           a.onebot.SelfID(),
+						At:               now,
+						TriggerMessageID: 0,
+					}, groupID, session.DisplayName)
+					a.log.Info("scheduled group trigger submitted", "group_id", groupID, "at", sc.At)
+					break
+				}
+				if scheduled {
+					continue
+				}
 				nowMS := now.UnixMilli()
 				if pc.MinRecent > 0 && nowMS-session.LastMessageAt > pc.MinRecent.D().Milliseconds() {
 					continue
@@ -97,7 +141,6 @@ func (a *App) RunProactive(ctx context.Context) {
 					st = &proactiveState{}
 					states[session.ID] = st
 				}
-				day := now.Format("2006-01-02")
 				if st.day != day {
 					st.day = day
 					st.count = 0
