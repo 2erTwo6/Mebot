@@ -86,6 +86,30 @@ type Message struct {
 	// Reasoning is the assistant turn's chain of thought. It is persisted for
 	// private chat only and echoed back to reasoning models on later requests.
 	Reasoning string
+	// ContextTrace carries extra model-context messages that must be replayed
+	// around this stored message, such as the tool calls and tool results of a
+	// frontdesk turn interrupted by /stop. It is JSON encoded so the model
+	// package stays independent of the LLM client package.
+	ContextTrace string
+}
+
+// ContextTraceMessage is one serialized message inside Message.ContextTrace.
+// Content is kept as a string because interrupted frontdesk turns only need
+// text, tool calls and tool results.
+type ContextTraceMessage struct {
+	Role             string                 `json:"role"`
+	Content          string                 `json:"content,omitempty"`
+	ReasoningContent string                 `json:"reasoning_content,omitempty"`
+	ToolCalls        []ContextTraceToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string                 `json:"tool_call_id,omitempty"`
+}
+
+// ContextTraceToolCall is the serialized form of an assistant tool call.
+type ContextTraceToolCall struct {
+	ID        string `json:"id"`
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 // PlainText returns a compact text rendering used for keyword matching,

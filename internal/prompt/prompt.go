@@ -4,6 +4,7 @@ package prompt
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -310,7 +311,11 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 	imagesUsed := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
-			out = append(out, llm.Message{Role: "assistant", Content: m.PlainText(), ReasoningContent: m.Reasoning})
+			text := m.PlainText()
+			if text != "" || m.Reasoning != "" || m.ContextTrace == "" {
+				out = append(out, llm.Message{Role: "assistant", Content: text, ReasoningContent: m.Reasoning})
+			}
+			out = appendContextTrace(out, m.ContextTrace)
 			continue
 		}
 		parts := make([]llm.ContentPart, 0, 2)
@@ -353,6 +358,41 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 			parts = []llm.ContentPart{{Type: "text", Text: "[空消息]"}}
 		}
 		out = append(out, llm.Message{Role: "user", Content: normalizeContent(parts)})
+		out = appendContextTrace(out, m.ContextTrace)
+	}
+	return out
+}
+
+// appendContextTrace replays model messages persisted alongside a chat
+// message. Only interrupted private frontdesk turns write these traces today.
+func appendContextTrace(out []llm.Message, raw string) []llm.Message {
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var trace []model.ContextTraceMessage
+	if err := json.Unmarshal([]byte(raw), &trace); err != nil {
+		return out
+	}
+	for _, t := range trace {
+		msg := llm.Message{
+			Role:             t.Role,
+			ReasoningContent: t.ReasoningContent,
+			ToolCallID:       t.ToolCallID,
+		}
+		if t.Content != "" {
+			msg.Content = t.Content
+		}
+		for _, call := range t.ToolCalls {
+			msg.ToolCalls = append(msg.ToolCalls, llm.ToolCall{
+				ID:   call.ID,
+				Type: call.Type,
+				Function: llm.CallFunc{
+					Name:      call.Name,
+					Arguments: call.Arguments,
+				},
+			})
+		}
+		out = append(out, msg)
 	}
 	return out
 }

@@ -601,7 +601,7 @@ func TestPrivateBusyAndStop(t *testing.T) {
 	send(43, "第三条")
 	<-entered
 	send(44, "/stop")
-	if got := readText(); !strings.Contains(got, "已停止当前处理") {
+	if got := readText(); got != "已停止" {
 		t.Fatalf("stop reply = %q", got)
 	}
 
@@ -613,11 +613,15 @@ func TestPrivateBusyAndStop(t *testing.T) {
 	max, _ := st.MaxMessageID(ctx, sess.ID)
 	msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 50)
 	var users, assistants int
+	var stopTrace string
 	for _, m := range msgs {
 		if m.Role == "user" {
 			users++
 			if m.PlainText() == "第二条" {
 				t.Fatal("busy message must not enter context")
+			}
+			if m.PlainText() == "第三条" {
+				stopTrace = m.ContextTrace
 			}
 		} else {
 			assistants++
@@ -625,5 +629,11 @@ func TestPrivateBusyAndStop(t *testing.T) {
 	}
 	if users != 2 || assistants != 1 {
 		t.Fatalf("users=%d assistants=%d msgs=%#v", users, assistants, msgs)
+	}
+	if !strings.Contains(stopTrace, "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具") {
+		t.Fatalf("missing interruption trace: %q", stopTrace)
+	}
+	if !strings.Contains(stopTrace, "已停止") {
+		t.Fatalf("missing stopped reply in trace: %q", stopTrace)
 	}
 }

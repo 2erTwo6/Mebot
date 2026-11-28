@@ -385,9 +385,8 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 	case "tasks":
 		a.listTasks(ctx, session)
 	case "stop":
-		if !a.agent.Stop(session.ID) {
-			a.sendPrivate(ctx, session.PeerID, "当前没有正在处理的任务。")
-		}
+		a.agent.Stop(session.ID)
+		a.sendPrivate(ctx, session.PeerID, "已停止")
 	case "status":
 		a.sendPrivate(ctx, session.PeerID, a.statusText())
 	default:

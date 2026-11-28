@@ -1,0 +1,106 @@
+package agent
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/llm"
+	"github.com/2erTwo6/mebot/internal/model"
+)
+
+func TestFrontdeskStopKeepsInterruptedToolContext(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "blocked-file")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) != 1 {
+			t.Errorf("frontdesk must not issue another model call after /stop")
+		}
+		writeJSON(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"cat","arguments":"{\"path\":\"`+fifo+`\"}"}}]},"finish_reason":"tool_calls"}]}`)
+	}))
+	defer srv.Close()
+
+	m := &Manager{
+		frontdesk: llm.New(config.Endpoint{BaseURL: srv.URL, Model: "frontdesk", Timeout: config.Duration(5 * time.Second)}, nil),
+		cfg: &config.Config{Agent: config.AgentConfig{
+			FrontdeskSteps: 5,
+			MaxOutputBytes: 4096,
+		}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		transcript []llm.Message
+		err        error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, _, transcript, err := m.runFrontdesk(ctx, &model.Session{ID: "s"}, []llm.Message{
+			llm.SystemText("system"),
+			llm.UserText("run a tool"),
+		})
+		done <- result{transcript: transcript, err: err}
+	}()
+
+	// catFile opens the FIFO and blocks. Cancel while that tool is in flight.
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	select {
+	case got := <-done:
+		if got.err == nil {
+			t.Fatal("expected cancellation error")
+		}
+		var toolResult string
+		foundCall := false
+		foundInstruction := false
+		for _, msg := range got.transcript {
+			if msg.Role == "assistant" && len(msg.ToolCalls) == 1 {
+				foundCall = true
+			}
+			if msg.Role == "tool" {
+				toolResult, _ = msg.Content.(string)
+			}
+			if msg.Role == "user" {
+				text, _ := msg.Content.(string)
+				if text == interruptedInstruction {
+					foundInstruction = true
+				}
+			}
+		}
+		if !foundCall {
+			t.Fatalf("assistant tool call missing: %#v", got.transcript)
+		}
+		if !strings.Contains(toolResult, interruptedToolResult) {
+			t.Fatalf("tool result = %q", toolResult)
+		}
+		if !foundInstruction {
+			t.Fatalf("interruption instruction missing: %#v", got.transcript)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runFrontdesk did not return promptly after cancellation")
+	}
+
+	// Unblock the tool goroutine so it does not linger past the test.
+	go func() {
+		for i := 0; i < 50; i++ {
+			f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+			if err == nil {
+				_ = f.Close()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+}

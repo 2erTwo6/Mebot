@@ -286,7 +286,7 @@ func (s *Store) CountMessages(ctx context.Context, sessionID string) (int64, err
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning`
+const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
@@ -296,7 +296,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 		content    string
 	)
 	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName,
-		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning)
+		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -341,16 +341,16 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	var res sql.Result
 	if msg.PlatformMessageID != nil {
 		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning)
-			VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
-			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning)
+			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	} else {
 		res, err = tx.ExecContext(ctx, `INSERT INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning)
-			VALUES(?,?,?,?,?,NULL,?,?,?,?)`,
+			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,NULL,?,?,?,?,?)`,
 			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
-			string(content), msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning)
+			string(content), msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	}
 	if err != nil {
 		return 0, false, fmt.Errorf("insert message: %w", err)
@@ -406,6 +406,14 @@ func nullableInt64(v *int64) any {
 
 func (s *Store) UpdateMessagePlatformID(ctx context.Context, messageID, platformMessageID int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE messages SET platform_message_id = ? WHERE id = ?`, platformMessageID, messageID)
+	return err
+}
+
+// SetMessageContextTrace stores model-context messages that should be
+// replayed after a persisted message. It is used to preserve partial
+// frontdesk tool calls when the user stops a turn.
+func (s *Store) SetMessageContextTrace(ctx context.Context, messageID int64, trace string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET context_trace = ? WHERE id = ?`, trace, messageID)
 	return err
 }
 

@@ -23,7 +23,8 @@ func (m *Manager) frontdeskSystem(sessionID string) string {
 - 交付产品用 send_file（会把文件复制到共享目录并上传给用户）。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；直接 cat 或把路径写进任务提示词，不要猜路径。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
-- 需要催促、补充要求、改变方向或让后台停止并还原时，用 interject 给指定任务传话；worker 会在下一次模型调用前看到。
+- 需要催促、补充要求或改变方向时，用 interject 传话；worker 会在下一次模型调用前看到。
+- 用户明确要求撤回/还原某个任务时，用 interject 并把 cancel 设为 true；任务会走恢复流程，最终状态记为“已撤回”。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
 dispatch 的任务提示词建议包含（格式不强制）：
 目标：…
@@ -72,17 +73,29 @@ func (m *Manager) taskSummary(sessionID string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, messages []llm.Message) (string, string, error) {
+const interruptedInstruction = "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具"
+
+const interruptedToolResult = "工具调用被强行打断，当前状态未知"
+
+func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, messages []llm.Message) (string, string, []llm.Message, error) {
 	if m.frontdesk == nil {
-		return "", "", fmt.Errorf("frontdesk model is not configured")
+		return "", "", messages, fmt.Errorf("frontdesk model is not configured")
 	}
 	tools := m.frontdeskTools(session)
 	steps := m.cfg.Agent.FrontdeskSteps
 	var lastText, lastReasoning string
 	for step := 0; steps <= 0 || step < steps; step++ {
+		if err := ctx.Err(); err != nil {
+			messages = appendInterruptedInstruction(messages)
+			return lastText, lastReasoning, messages, err
+		}
 		resp, err := m.frontdesk.Complete(ctx, llm.Request{Messages: messages, Tools: tools})
 		if err != nil {
-			return "", "", err
+			if ctx.Err() != nil {
+				messages = appendInterruptedInstruction(messages)
+				return lastText, lastReasoning, messages, ctx.Err()
+			}
+			return lastText, lastReasoning, messages, err
 		}
 		if strings.TrimSpace(resp.Content) != "" {
 			lastText = resp.Content
@@ -98,19 +111,83 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 		})
 		if len(resp.ToolCalls) == 0 {
 			if strings.TrimSpace(resp.Content) == "" {
-				return "", "", fmt.Errorf("模型返回空内容（finish_reason=%s）", resp.FinishReason)
+				return "", "", messages, fmt.Errorf("模型返回空内容（finish_reason=%s）", resp.FinishReason)
 			}
-			return resp.Content, resp.ReasoningContent, nil
+			return resp.Content, resp.ReasoningContent, messages, nil
 		}
-		for _, call := range resp.ToolCalls {
-			result, err := m.execFrontdeskTool(ctx, session, call)
-			if err != nil {
-				result = "工具执行失败: " + err.Error()
+		for i, call := range resp.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				// The assistant emitted a batch of tool calls, but the user's
+				// stop arrived before this call started. Every call still needs
+				// a tool response so the replayed context remains valid.
+				for _, rest := range resp.ToolCalls[i:] {
+					messages = append(messages, llm.ToolResult(rest.ID, interruptedToolResult))
+				}
+				messages = appendInterruptedInstruction(messages)
+				return lastText, lastReasoning, messages, err
 			}
-			messages = append(messages, llm.ToolResult(call.ID, truncate(result, 8000)))
+			outcome := make(chan frontdeskToolOutcome, 1)
+			go func(call llm.ToolCall) {
+				result, err := m.execFrontdeskTool(ctx, session, call)
+				outcome <- frontdeskToolOutcome{result: result, err: err}
+			}(call)
+			select {
+			case result := <-outcome:
+				if err := ctx.Err(); err != nil {
+					// Preserve whatever the tool had produced before the stop, then
+					// mark the call as interrupted. Remaining calls were abandoned.
+					messages = append(messages, llm.ToolResult(call.ID, interruptedToolResponse(result.result)))
+					for _, rest := range resp.ToolCalls[i+1:] {
+						messages = append(messages, llm.ToolResult(rest.ID, interruptedToolResult))
+					}
+					messages = appendInterruptedInstruction(messages)
+					return lastText, lastReasoning, messages, err
+				}
+				if result.err != nil {
+					result.result = "工具执行失败: " + result.err.Error()
+				}
+				messages = append(messages, llm.ToolResult(call.ID, truncate(result.result, 8000)))
+			case <-ctx.Done():
+				// Some tools cannot observe cancellation (for example a local
+				// file read). Do not keep the turn blocked waiting for them.
+				result := ""
+				select {
+				case completed := <-outcome:
+					result = completed.result
+				default:
+				}
+				messages = append(messages, llm.ToolResult(call.ID, interruptedToolResponse(result)))
+				for _, rest := range resp.ToolCalls[i+1:] {
+					messages = append(messages, llm.ToolResult(rest.ID, interruptedToolResult))
+				}
+				messages = appendInterruptedInstruction(messages)
+				return lastText, lastReasoning, messages, ctx.Err()
+			}
 		}
 	}
-	return lastText, lastReasoning, nil
+	return lastText, lastReasoning, messages, nil
+}
+
+type frontdeskToolOutcome struct {
+	result string
+	err    error
+}
+
+func interruptedToolResponse(result string) string {
+	result = strings.TrimSpace(result)
+	if result == "" {
+		return interruptedToolResult
+	}
+	return result + "\n\n" + interruptedToolResult
+}
+
+func appendInterruptedInstruction(messages []llm.Message) []llm.Message {
+	if len(messages) > 0 {
+		if text, ok := messages[len(messages)-1].Content.(string); ok && text == interruptedInstruction {
+			return messages
+		}
+	}
+	return append(messages, llm.UserText(interruptedInstruction))
 }
 
 func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session, call llm.ToolCall) (string, error) {
@@ -234,6 +311,7 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		var args struct {
 			TaskID  string `json:"task_id"`
 			Message string `json:"message"`
+			Cancel  bool   `json:"cancel"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", err
@@ -241,6 +319,18 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		task, err := m.FindTask(ctx, session.ID, args.TaskID)
 		if err != nil {
 			return "", err
+		}
+		if args.Cancel {
+			if err := m.RevokeTask(ctx, session.ID, task.ID); err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(args.Message) != "" {
+				_ = m.Interject(ctx, session.ID, task.ID, args.Message)
+			}
+			return "已请求撤回；恢复完成后再通知你。", nil
+		}
+		if strings.TrimSpace(args.Message) == "" {
+			return "", fmt.Errorf("message is required")
 		}
 		if err := m.Interject(ctx, session.ID, task.ID, args.Message); err != nil {
 			return "", err
@@ -327,14 +417,15 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 					"limit":   map[string]any{"type": "integer", "description": "条数；查任务时默认 20，传 -1 看全部；列任务时默认 5，上限 50"},
 				},
 			}),
-		llm.NewTool("interject", "给运行中的后台任务传一句话：可以催促、补充要求、改变方向，或让它停止并恢复原状。",
+		llm.NewTool("interject", "给运行中的后台任务传话，或撤回它。cancel=true 会走撤回恢复流程并把任务标成已撤回；否则只转达 message。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"task_id": map[string]any{"type": "string", "description": "任务 id 或其前缀"},
-					"message": map[string]any{"type": "string", "description": "要转达给 worker 的话"},
+					"message": map[string]any{"type": "string", "description": "要转达给 worker 的话；cancel=true 时可选"},
+					"cancel":  map[string]any{"type": "boolean", "description": "true = 撤回任务并让它恢复原状"},
 				},
-				"required": []string{"task_id", "message"},
+				"required": []string{"task_id"},
 			}),
 		llm.NewTool("answer_task", "回答后台 worker 提出的问题。",
 			map[string]any{

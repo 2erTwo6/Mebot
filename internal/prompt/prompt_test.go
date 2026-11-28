@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,5 +120,44 @@ func TestBuildPrivateKeepsAssistantReasoning(t *testing.T) {
 	}
 	if out[2].ReasoningContent != "之前的思考" {
 		t.Fatalf("reasoning = %q", out[2].ReasoningContent)
+	}
+}
+
+func TestBuildPrivateReplaysInterruptedToolTrace(t *testing.T) {
+	trace := []model.ContextTraceMessage{
+		{Role: "assistant", ToolCalls: []model.ContextTraceToolCall{{
+			ID: "call_1", Type: "function", Name: "bash", Arguments: `{"command":"sleep 10"}`,
+		}}},
+		{Role: "tool", ToolCallID: "call_1", Content: "部分输出\n\n工具调用被强行打断，当前状态未知"},
+		{Role: "user", Content: "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具"},
+		{Role: "assistant", Content: "已停止"},
+	}
+	raw, err := json.Marshal(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := []model.Message{{
+		Role:         "user",
+		Parts:        []model.Part{{Type: model.PartText, Text: "执行任务"}},
+		ContextTrace: string(raw),
+	}}
+	out := BuildPrivate("sys", msgs, nil, false)
+	if len(out) != 6 {
+		t.Fatalf("messages = %#v", out)
+	}
+	if out[1].Role != "user" || out[2].Role != "assistant" || len(out[2].ToolCalls) != 1 {
+		t.Fatalf("tool call trace missing: %#v", out)
+	}
+	if out[3].Role != "tool" || out[3].ToolCallID != "call_1" {
+		t.Fatalf("tool response missing: %#v", out[3])
+	}
+	if text, _ := out[3].Content.(string); !strings.Contains(text, "工具调用被强行打断，当前状态未知") {
+		t.Fatalf("tool response = %q", text)
+	}
+	if text, _ := out[4].Content.(string); text != "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具" {
+		t.Fatalf("interruption trace = %q", text)
+	}
+	if text, _ := out[5].Content.(string); text != "已停止" {
+		t.Fatalf("stopped reply trace = %q", text)
 	}
 }

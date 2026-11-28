@@ -48,15 +48,40 @@ func sandboxBash(ctx context.Context, command string, timeout time.Duration, max
 	buf := &cappedBuffer{max: maxOut}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+	// A blocked child can keep the inherited stdout pipe open after
+	// systemd-run itself is killed. Bound that wait so /stop can return
+	// promptly even if the transient unit is slow to disappear.
+	cmd.WaitDelay = 2 * time.Second
+
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		select {
+		case <-runCtx.Done():
+			// Killing systemd-run does not stop the transient unit. The unit
+			// may not exist yet, so retry the stop briefly.
+			for i := 0; i < 20; i++ {
+				_ = exec.Command("systemctl", "stop", "--no-block", unit+".service").Run()
+				_ = exec.Command("systemctl", "kill", "--signal=KILL", unit+".service").Run()
+				select {
+				case <-finished:
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		case <-finished:
+		}
+	}()
+
 	err := cmd.Run()
 	out := strings.TrimSpace(buf.String())
 	if buf.truncated {
 		out += "\n[输出已截断]"
 	}
 	if runCtx.Err() != nil {
-		// Killing systemd-run does not stop the transient unit.
-		stop := exec.Command("systemctl", "stop", unit+".service")
-		_ = stop.Run()
+		// Cover the race where cancellation happens just as the command exits.
+		_ = exec.Command("systemctl", "stop", "--no-block", unit+".service").Run()
+		_ = exec.Command("systemctl", "kill", "--signal=KILL", unit+".service").Run()
 		return out, errors.New("命令超时")
 	}
 	if err != nil {
