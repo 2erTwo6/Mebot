@@ -173,8 +173,64 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 		a.log.Error("ingest private message", "err", err)
 		return
 	}
-	if inserted && hasReplyText(p) {
+	if !inserted {
+		return
+	}
+	if hasReplyText(p) {
 		a.agent.SubmitUser(session, msg)
+		return
+	}
+	if ack := mediaAck(p.Parts); ack != "" {
+		a.sendFixedReply(ctx, session, ack)
+	}
+}
+
+// mediaAck describes a media-only message for the fixed acknowledgement. It
+// returns "" for messages that are neither image nor file (stickers, faces).
+func mediaAck(parts []model.Part) string {
+	var image, file bool
+	for _, part := range parts {
+		switch part.Type {
+		case model.PartImage:
+			image = true
+		case model.PartFile:
+			file = true
+		}
+	}
+	kind := ""
+	switch {
+	case image && file:
+		kind = "图片/文件"
+	case image:
+		kind = "图片"
+	case file:
+		kind = "文件"
+	default:
+		return ""
+	}
+	return "我已收到你发送过来的" + kind + "，请问需要我做什么？"
+}
+
+// sendFixedReply sends a canned reply and records it so the next model turn
+// sees the acknowledgement in history.
+func (a *App) sendFixedReply(ctx context.Context, session *model.Session, text string) {
+	for _, chunk := range splitText(text, 3500) {
+		if _, err := a.onebot.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
+			a.log.Error("send private ack", "user_id", session.PeerID, "err", err)
+			return
+		}
+	}
+	now := time.Now().UnixMilli()
+	msg := &model.Message{
+		SessionID:  session.ID,
+		Role:       "assistant",
+		SenderName: a.cfg.BotName,
+		Parts:      []model.Part{{Type: model.PartText, Text: text}},
+		EventTime:  now,
+		CreatedAt:  now,
+	}
+	if _, _, err := a.store.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		a.log.Error("store private ack", "err", err)
 	}
 }
 

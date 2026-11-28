@@ -334,9 +334,43 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 	if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
-	if _, _, err := c.ReadMessage(); err == nil {
-		t.Fatal("image-only message must not trigger a reply")
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected acknowledgement action: %v", err)
+	}
+	var action struct {
+		Action string `json:"action"`
+		Echo   string `json:"echo"`
+		Params struct {
+			Message []struct {
+				Type string         `json:"type"`
+				Data map[string]any `json:"data"`
+			} `json:"message"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(raw, &action); err != nil {
+		t.Fatal(err)
+	}
+	if action.Action != "send_private_msg" {
+		t.Fatalf("action = %s", action.Action)
+	}
+	var ack string
+	for _, seg := range action.Params.Message {
+		if seg.Type == "text" {
+			if v, ok := seg.Data["text"].(string); ok {
+				ack += v
+			}
+		}
+	}
+	if !strings.Contains(ack, "我已收到你发送过来的图片") {
+		t.Fatalf("ack = %q", ack)
+	}
+	resp, _ := json.Marshal(map[string]any{
+		"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 9001}, "echo": action.Echo,
+	})
+	if err := c.WriteMessage(websocket.TextMessage, resp); err != nil {
+		t.Fatal(err)
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("llm calls = %d", calls.Load())
@@ -347,11 +381,12 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 		if sess != nil {
 			max, _ := st.MaxMessageID(ctx, sess.ID)
 			msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 10)
-			if len(msgs) == 1 && msgs[0].Role == "user" {
+			if len(msgs) == 2 && msgs[0].Role == "user" && msgs[1].Role == "assistant" &&
+				strings.Contains(msgs[1].PlainText(), "我已收到你发送过来的图片") {
 				return
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("image message was not stored as context")
+	t.Fatal("image message and acknowledgement were not stored")
 }
