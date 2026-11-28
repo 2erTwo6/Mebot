@@ -184,15 +184,14 @@ type AgentConfig struct {
 	OutboxMount string `yaml:"outbox_mount"`
 	// MaxParallelTasks is also the number of worker slots; dispatch fails
 	// while all of them are busy.
-	MaxParallelTasks     int      `yaml:"max_parallel_tasks"`
-	FrontdeskSteps       int      `yaml:"frontdesk_steps"`
-	MaxSteps             int      `yaml:"max_steps"`
-	TaskTimeout          Duration `yaml:"task_timeout"`
-	AskTimeout           Duration `yaml:"ask_timeout"`
-	RevokeSteps          int      `yaml:"revoke_steps"`
-	FrontdeskBashTimeout Duration `yaml:"frontdesk_bash_timeout"`
-	MaxOutputBytes       int      `yaml:"max_output_bytes"`
-	MaxFileBytes         int64    `yaml:"max_file_bytes"`
+	MaxParallelTasks int      `yaml:"max_parallel_tasks"`
+	FrontdeskSteps   int      `yaml:"frontdesk_steps"`
+	MaxSteps         int      `yaml:"max_steps"`
+	TaskTimeout      Duration `yaml:"task_timeout"`
+	AskTimeout       Duration `yaml:"ask_timeout"`
+	RevokeSteps      int      `yaml:"revoke_steps"`
+	MaxOutputBytes   int      `yaml:"max_output_bytes"`
+	MaxFileBytes     int64    `yaml:"max_file_bytes"`
 }
 
 // LogConfig controls slog output.
@@ -355,18 +354,17 @@ func defaults() *Config {
 			},
 		},
 		Agent: AgentConfig{
-			Workspace:            "./data/workspace",
-			Outbox:               "./data/outbox",
-			OutboxMount:          "/outbox",
-			MaxParallelTasks:     5,
-			FrontdeskSteps:       0,
-			MaxSteps:             0,
-			TaskTimeout:          0,
-			AskTimeout:           Duration(30 * time.Minute),
-			RevokeSteps:          0,
-			FrontdeskBashTimeout: Duration(120 * time.Second),
-			MaxOutputBytes:       32768,
-			MaxFileBytes:         20 << 20,
+			Workspace:        "./data/workspace",
+			Outbox:           "./data/outbox",
+			OutboxMount:      "/outbox",
+			MaxParallelTasks: 5,
+			FrontdeskSteps:   0,
+			MaxSteps:         0,
+			TaskTimeout:      0,
+			AskTimeout:       Duration(30 * time.Minute),
+			RevokeSteps:      0,
+			MaxOutputBytes:   32768,
+			MaxFileBytes:     20 << 20,
 		},
 		Log: LogConfig{Level: "info", Format: "text"},
 	}
@@ -465,9 +463,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.RevokeSteps < 0 {
 		c.Agent.RevokeSteps = 0
-	}
-	if c.Agent.FrontdeskBashTimeout <= 0 {
-		c.Agent.FrontdeskBashTimeout = Duration(120 * time.Second)
 	}
 	if c.Agent.MaxOutputBytes <= 0 {
 		c.Agent.MaxOutputBytes = 32768

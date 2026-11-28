@@ -161,3 +161,37 @@ func TestBuildPrivateReplaysInterruptedToolTrace(t *testing.T) {
 		t.Fatalf("stopped reply trace = %q", text)
 	}
 }
+
+func TestUserMessagesCarryBeijingTimestamps(t *testing.T) {
+	ts := time.Date(2026, 11, 28, 12, 15, 42, 0, time.UTC).UnixMilli()
+	expected := "时间: 2026-11-28 20:15:42 北京时间"
+
+	private := BuildPrivate("sys", []model.Message{
+		{Role: "user", EventTime: ts, Parts: []model.Part{{Type: model.PartText, Text: "你好"}}},
+		{Role: "assistant", EventTime: ts, Parts: []model.Part{{Type: model.PartText, Text: "你好呀"}}},
+	}, nil, false)
+	userText, _ := private[1].Content.(string)
+	if !strings.Contains(userText, "["+expected+"]") || !strings.Contains(userText, "你好") {
+		t.Fatalf("private user message missing timestamp: %q", userText)
+	}
+	assistantText, _ := private[2].Content.(string)
+	if strings.Contains(assistantText, "时间:") {
+		t.Fatalf("assistant message should not be timestamped: %q", assistantText)
+	}
+
+	group := BuildGroup([]model.Message{
+		{Role: "user", SenderID: strPtr(42), SenderName: "小明", EventTime: ts,
+			Parts: []model.Part{{Type: model.PartText, Text: "群消息"}}},
+	}, GroupOptions{
+		BotName: "Mebot", GroupID: 1,
+		Now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC),
+	})
+	groupText, _ := group[1].Content.(string)
+	if !strings.Contains(groupText, "["+expected+"]") || !strings.Contains(groupText, "[QQ:42|小明]") {
+		t.Fatalf("group user message missing timestamp: %q", groupText)
+	}
+	systemText, _ := group[0].Content.(string)
+	if strings.Contains(systemText, "当前时间（北京时间）") {
+		t.Fatalf("group system prompt must stay static for prefix caching: %q", systemText)
+	}
+}

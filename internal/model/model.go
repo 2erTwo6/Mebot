@@ -88,7 +88,7 @@ type Message struct {
 	Reasoning string
 	// ContextTrace carries extra model-context messages that must be replayed
 	// around this stored message, such as the tool calls and tool results of a
-	// frontdesk turn interrupted by /stop. It is JSON encoded so the model
+	// canceled frontdesk turn. It is JSON encoded so the model
 	// package stays independent of the LLM client package.
 	ContextTrace string
 }

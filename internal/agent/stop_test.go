@@ -2,41 +2,63 @@ package agent
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/2erTwo6/mebot/internal/config"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
+	"github.com/2erTwo6/mebot/internal/onebot"
 )
 
+type blockingUploadSender struct {
+	started chan struct{}
+}
+
+func (s *blockingUploadSender) SendPrivate(context.Context, int64, []onebot.Segment) (int64, error) {
+	return 0, nil
+}
+
+func (s *blockingUploadSender) UploadPrivateFile(ctx context.Context, _ int64, _, _ string) error {
+	close(s.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestFrontdeskStopKeepsInterruptedToolContext(t *testing.T) {
-	fifo := filepath.Join(t.TempDir(), "blocked-file")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skipf("mkfifo unavailable: %v", err)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "result.txt")
+	if err := os.WriteFile(src, []byte("result"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&calls, 1) != 1 {
 			t.Errorf("frontdesk must not issue another model call after /stop")
+			return
 		}
-		writeJSON(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"cat","arguments":"{\"path\":\"`+fifo+`\"}"}}]},"finish_reason":"tool_calls"}]}`)
+		writeJSON(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"send_file","arguments":"{\"path\":\"`+src+`\"}"}}]},"finish_reason":"tool_calls"}]}`)
 	}))
 	defer srv.Close()
 
+	sender := &blockingUploadSender{started: make(chan struct{})}
 	m := &Manager{
+		log:       slog.Default(),
+		api:       sender,
 		frontdesk: llm.New(config.Endpoint{BaseURL: srv.URL, Model: "frontdesk", Timeout: config.Duration(5 * time.Second)}, nil),
 		cfg: &config.Config{Agent: config.AgentConfig{
+			Outbox:         dir,
 			FrontdeskSteps: 5,
 			MaxOutputBytes: 4096,
+			MaxFileBytes:   1 << 20,
 		}},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -54,8 +76,11 @@ func TestFrontdeskStopKeepsInterruptedToolContext(t *testing.T) {
 		done <- result{transcript: transcript, err: err}
 	}()
 
-	// catFile opens the FIFO and blocks. Cancel while that tool is in flight.
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-sender.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("send_file tool did not start")
+	}
 	cancel()
 	select {
 	case got := <-done:
@@ -91,16 +116,4 @@ func TestFrontdeskStopKeepsInterruptedToolContext(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("runFrontdesk did not return promptly after cancellation")
 	}
-
-	// Unblock the tool goroutine so it does not linger past the test.
-	go func() {
-		for i := 0; i < 50; i++ {
-			f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-			if err == nil {
-				_ = f.Close()
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
 }

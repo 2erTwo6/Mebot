@@ -102,7 +102,6 @@ agent:
   task_timeout: 0s     # 0 表示任务不设总时长上限
   ask_timeout: 30m
   revoke_steps: 0
-  frontdesk_bash_timeout: 120s
   max_output_bytes: 32768
   max_file_bytes: 20971520
 

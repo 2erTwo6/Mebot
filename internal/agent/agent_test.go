@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,7 +87,7 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 			if m.Role == "tool" {
 				hasToolResult = true
 			}
-			if m.Role == "user" && strings.HasPrefix(strings.TrimSpace(text), "[系统通知]") {
+			if m.Role == "user" && strings.Contains(text, "[系统通知]") {
 				hasNotice = true
 			}
 		}
@@ -131,7 +133,7 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 			Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 5,
 			TaskTimeout: config.Duration(10 * time.Second), AskTimeout: config.Duration(5 * time.Second),
-			RevokeSteps: 2, FrontdeskBashTimeout: config.Duration(5 * time.Second),
+			RevokeSteps:    2,
 			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20,
 		},
 		LLM: config.LLMConfig{
@@ -153,20 +155,48 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 		tasks, _ := st.ListTasks(ctx, session.ID, 10)
 		if len(tasks) == 1 && tasks[0].Status == model.TaskFinished {
 			mu.Lock()
-			defer mu.Unlock()
-			if len(workerRequests) != 1 {
-				t.Fatalf("worker requests = %d", len(workerRequests))
+			requestCount := len(workerRequests)
+			var workerRequest string
+			if requestCount > 0 {
+				workerRequest = workerRequests[0]
 			}
-			if strings.Contains(workerRequests[0], "帮我查三篇 Go 资料") {
-				t.Fatalf("worker saw chat history: %s", workerRequests[0])
+			mu.Unlock()
+			if requestCount != 1 {
+				t.Fatalf("worker requests = %d", requestCount)
 			}
-			if !strings.Contains(workerRequests[0], "查三篇关于 Go 的资料并总结") {
-				t.Fatalf("worker missing task prompt: %s", workerRequests[0])
+			if strings.Contains(workerRequest, "帮我查三篇 Go 资料") {
+				t.Fatalf("worker saw chat history: %s", workerRequest)
+			}
+			if !strings.Contains(workerRequest, "查三篇关于 Go 的资料并总结") {
+				t.Fatalf("worker missing task prompt: %s", workerRequest)
 			}
 			if tasks[0].Result == "" {
 				t.Fatalf("task result is empty")
 			}
-			return
+			max, _ := st.MaxMessageID(ctx, session.ID)
+			msgs, _ := st.ListMessagesUpTo(ctx, session.ID, max, 50)
+			var trace string
+			noticePersisted := false
+			finalPersisted := false
+			for _, msg := range msgs {
+				text := msg.PlainText()
+				if msg.Role == "user" && strings.Contains(text, "帮我查三篇 Go 资料") {
+					trace = msg.ContextTrace
+				}
+				if msg.Role == "user" && strings.Contains(text, "[系统通知]") && strings.Contains(text, "[任务结束]") {
+					noticePersisted = true
+				}
+				if msg.Role == "assistant" && strings.Contains(text, "任务完成：查到三篇资料") {
+					finalPersisted = true
+				}
+			}
+			if trace != "" && noticePersisted && finalPersisted {
+				if !strings.Contains(trace, `"name":"dispatch"`) ||
+					!strings.Contains(trace, "任务已派发") {
+					t.Fatalf("frontdesk tool trace = %s", trace)
+				}
+				return
+			}
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
@@ -194,7 +224,7 @@ func TestBusyDispatchFails(t *testing.T) {
 			Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2, TaskTimeout: config.Duration(10 * time.Second),
 			AskTimeout: config.Duration(5 * time.Second), RevokeSteps: 1,
-			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 1024, MaxFileBytes: 1 << 20,
+			MaxOutputBytes: 1024, MaxFileBytes: 1 << 20,
 		},
 	}
 	endpoint := config.Endpoint{BaseURL: llmSrv.URL, Model: "fake", Timeout: config.Duration(5 * time.Second)}
@@ -231,4 +261,109 @@ func contentString(v any) string {
 func writeJSON(w http.ResponseWriter, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(body))
+}
+
+func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
+	m := &Manager{
+		cfg: &config.Config{
+			BotName: "Mebot",
+			OwnerQQ: 42,
+			Persona: "你的名字是 Mebot，主人是 owner",
+		},
+	}
+	system := m.frontdeskSystem()
+	if !strings.Contains(system, "QQ：42") {
+		t.Fatalf("owner QQ missing from frontdesk system: %q", system)
+	}
+	if !strings.Contains(system, "人设与说话风格") || !strings.Contains(system, "主人是 owner") {
+		t.Fatalf("persona missing from frontdesk system: %q", system)
+	}
+	for _, dynamic := range []string{"昵称：", "运行中的任务", "等待回答的询问", "当前时间：", "当前时间（北京时间）", "当前没有运行中的任务"} {
+		if strings.Contains(system, dynamic) {
+			t.Fatalf("dynamic value %q leaked into frontdesk system: %q", dynamic, system)
+		}
+	}
+}
+
+func TestFrontdeskToolsDoNotExposeShellOrFileReads(t *testing.T) {
+	m := &Manager{}
+	for _, tool := range m.frontdeskTools(nil) {
+		switch tool.Function.Name {
+		case "bash", "ls", "tree", "cat":
+			t.Fatalf("frontdesk must not expose %s", tool.Function.Name)
+		}
+	}
+}
+
+func TestFrontdeskFailurePersistsToolTraceAndError(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	src := dir + "/result.txt"
+	if err := os.WriteFile(src, []byte("result"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			writeJSON(w, `{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"send_file","arguments":"{\"path\":\"`+src+`\"}"}}]},"finish_reason":"tool_calls"}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"synthetic provider failure"}}`))
+	}))
+	defer llmSrv.Close()
+
+	session, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	pm := int64(124)
+	msg := &model.Message{SessionID: session.ID, Role: "user", SenderName: "owner",
+		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "请发文件"}}}
+	id, _, err := st.InsertMessageWithImages(ctx, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.ID = id
+
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Agent: config.AgentConfig{
+			Outbox: t.TempDir(), MaxFileBytes: 1 << 20, MaxOutputBytes: 4096,
+			FrontdeskSteps: 5,
+		},
+		LLM: config.LLMConfig{Private: config.PrivateLLM{
+			Orchestrator: config.Endpoint{SupportsVision: false},
+		}},
+	}
+	endpoint := config.Endpoint{BaseURL: llmSrv.URL, Model: "fake", Timeout: config.Duration(5 * time.Second)}
+	m := New(st, cfg, llm.New(endpoint, nil), llm.New(endpoint, nil), &fakeSender{ch: make(chan sentMsg, 8)}, nil)
+	m.Start(ctx)
+	defer m.Close()
+	m.SubmitUser(session, msg)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		max, _ := st.MaxMessageID(ctx, session.ID)
+		msgs, _ := st.ListMessagesUpTo(ctx, session.ID, max, 50)
+		for _, got := range msgs {
+			if got.Role != "user" || !strings.Contains(got.PlainText(), "请发文件") {
+				continue
+			}
+			trace := got.ContextTrace
+			if strings.Contains(trace, `"name":"send_file"`) &&
+				strings.Contains(trace, "已发送文件") &&
+				strings.Contains(trace, "[系统错误]") &&
+				strings.Contains(trace, "synthetic provider failure") &&
+				strings.Contains(trace, "出错了：") {
+				return
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("failure trace was not persisted")
 }

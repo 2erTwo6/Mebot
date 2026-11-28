@@ -13,64 +13,31 @@ import (
 	"github.com/2erTwo6/mebot/internal/model"
 )
 
-func (m *Manager) frontdeskSystem(sessionID string) string {
-	return fmt.Sprintf(`你是「%s」，用户的私人助理和调度者，也是唯一和用户直接对话的 agent。
+func (m *Manager) frontdeskSystem() string {
+	system := fmt.Sprintf(`你是「%s」，用户的私人助理和调度者，也是唯一和用户直接对话的 agent。
+当前私聊对象：你的主人，QQ：%d。
 工作方式：
-- 简单问题直接回答。需要看文件时用 ls / tree / cat；需要跑只读命令时用 bash。
-- bash 运行在只读沙箱里：不能写文件、不能安装软件，但可以联网（curl 等）。
+- 简单问题直接回答。不要自己读取或修改文件；需要查看、处理文件时派给后台 worker。
 - 需要改动文件、长时间执行、安装依赖或做实际工作，必须用 dispatch 交给后台 worker，不要自己假装完成。
 - 后台任务异步执行；任务结束、任务提问、撤回完成都会以「[系统通知]」的形式发给你。
 - 交付产品用 send_file（会把文件复制到共享目录并上传给用户）。
-- 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；直接 cat 或把路径写进任务提示词，不要猜路径。
+- 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
+- 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；需要处理时把路径写进 dispatch 的任务提示词，不要猜路径。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
 - 需要催促、补充要求或改变方向时，用 interject 传话；worker 会在下一次模型调用前看到。
 - 用户明确要求撤回/还原某个任务时，用 interject 并把 cancel 设为 true；任务会走恢复流程，最终状态记为“已撤回”。
+- 不要试图读取 Mebot 的数据库、配置文件或源码来获取用户身份或内部状态；用户身份已在上方给出。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
 dispatch 的任务提示词建议包含（格式不强制）：
 目标：…
 输入/路径：…
 步骤建议：…
 验收标准：…
-期望产物：…
-当前时间：%s。
-%s`, m.cfg.BotName, time.Now().Format("2006-01-02 15:04:05"), m.taskSummary(sessionID))
-}
-
-func (m *Manager) taskSummary(sessionID string) string {
-	var b strings.Builder
-	tasks, err := m.store.ListTasks(context.Background(), sessionID, 10)
-	if err == nil {
-		running := make([]model.Task, 0, len(tasks))
-		for _, t := range tasks {
-			if t.Status == model.TaskRunning {
-				running = append(running, t)
-			}
-		}
-		if len(running) > 0 {
-			b.WriteString("运行中的任务：\n")
-			for _, t := range running {
-				fmt.Fprintf(&b, "- #%s《%s》\n", shortID(t.ID), t.Title)
-			}
-		}
+期望产物：…`, m.cfg.BotName, m.cfg.OwnerQQ)
+	if persona := strings.TrimSpace(m.cfg.Persona); persona != "" {
+		system += "\n\n人设与说话风格（优先遵守）：\n" + persona
 	}
-	m.mu.Lock()
-	asks := make([]*pendingAsk, 0, len(m.asks))
-	for _, pa := range m.asks {
-		if pa.sessionID == sessionID {
-			asks = append(asks, pa)
-		}
-	}
-	m.mu.Unlock()
-	if len(asks) > 0 {
-		b.WriteString("等待回答的询问：\n")
-		for _, pa := range asks {
-			fmt.Fprintf(&b, "- #%s《%s》：%s\n", shortID(pa.taskID), pa.title, truncate(pa.question, 200))
-		}
-	}
-	if b.Len() == 0 {
-		return "当前没有运行中的任务。"
-	}
-	return strings.TrimSpace(b.String())
+	return system
 }
 
 const interruptedInstruction = "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具"
@@ -126,6 +93,8 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 				messages = appendInterruptedInstruction(messages)
 				return lastText, lastReasoning, messages, err
 			}
+			m.log.Info("frontdesk tool call", "session", session.ID,
+				"tool", call.Function.Name, "args", truncate(call.Function.Arguments, 800))
 			outcome := make(chan frontdeskToolOutcome, 1)
 			go func(call llm.ToolCall) {
 				result, err := m.execFrontdeskTool(ctx, session, call)
@@ -133,6 +102,9 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			}(call)
 			select {
 			case result := <-outcome:
+				m.log.Info("frontdesk tool result", "session", session.ID,
+					"tool", call.Function.Name, "bytes", len(result.result),
+					"result", truncate(result.result, 500))
 				if err := ctx.Err(); err != nil {
 					// Preserve whatever the tool had produced before the stop, then
 					// mark the call as interrupted. Remaining calls were abandoned.
@@ -156,6 +128,9 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 					result = completed.result
 				default:
 				}
+				m.log.Info("frontdesk tool interrupted", "session", session.ID,
+					"tool", call.Function.Name, "bytes", len(result),
+					"result", truncate(result, 500))
 				messages = append(messages, llm.ToolResult(call.ID, interruptedToolResponse(result)))
 				for _, rest := range resp.ToolCalls[i+1:] {
 					messages = append(messages, llm.ToolResult(rest.ID, interruptedToolResult))
@@ -197,44 +172,7 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		raw = json.RawMessage("{}")
 	}
 	switch name {
-	case "ls":
-		var args struct {
-			Path string `json:"path"`
-		}
-		_ = json.Unmarshal(raw, &args)
-		return m.listDir(args.Path)
-	case "tree":
-		var args struct {
-			Path  string `json:"path"`
-			Depth int    `json:"depth"`
-		}
-		_ = json.Unmarshal(raw, &args)
-		return m.tree(args.Path, args.Depth)
-	case "cat":
-		var args struct {
-			Path string `json:"path"`
-		}
-		_ = json.Unmarshal(raw, &args)
-		return m.catFile(args.Path)
-	case "bash":
-		var args struct {
-			Command        string `json:"command"`
-			TimeoutSeconds int    `json:"timeout_seconds"`
-		}
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(args.Command) == "" {
-			return "", fmt.Errorf("command is required")
-		}
-		timeout := time.Duration(args.TimeoutSeconds) * time.Second
-		if timeout <= 0 {
-			timeout = m.cfg.Agent.FrontdeskBashTimeout.D()
-		}
-		if timeout > m.cfg.Agent.FrontdeskBashTimeout.D() {
-			timeout = m.cfg.Agent.FrontdeskBashTimeout.D()
-		}
-		return sandboxBash(ctx, args.Command, timeout, m.cfg.Agent.MaxOutputBytes)
+
 	case "send_file":
 		var args struct {
 			Path string `json:"path"`
@@ -359,38 +297,7 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 
 func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 	return []llm.Tool{
-		llm.NewTool("ls", "列出目录内容（名称、类型、大小、修改时间）。",
-			map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "description": "目录路径，默认任务工作区根目录"},
-				},
-			}),
-		llm.NewTool("tree", "递归列出目录结构，默认深度 2。",
-			map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path":  map[string]any{"type": "string", "description": "目录路径，默认任务工作区根目录"},
-					"depth": map[string]any{"type": "integer", "description": "递归深度，默认 2，上限 6"},
-				},
-			}),
-		llm.NewTool("cat", "读取文本文件内容，二进制文件会被拒绝。",
-			map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "description": "文件路径"},
-				},
-				"required": []string{"path"},
-			}),
-		llm.NewTool("bash", "在只读沙箱里执行 bash 命令用于查看信息，不能写文件；可以联网。",
-			map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"command":         map[string]any{"type": "string", "description": "要执行的命令"},
-					"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数，默认 120，上限 120"},
-				},
-				"required": []string{"command"},
-			}),
+
 		llm.NewTool("send_file", "把一个文件交付给用户（复制到共享目录并上传）。",
 			map[string]any{
 				"type": "object",

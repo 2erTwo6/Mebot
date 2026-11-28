@@ -195,7 +195,7 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 	}
 }
 
-const busyReply = "正在处理之前的任务，请等待，可输入/stop立刻停止，请在我处理完成后再次发送。"
+const busyReply = "正在处理之前的任务，请等待，请在我处理完成后再次发送。"
 
 // mediaAck describes a media-only message for the fixed acknowledgement. It
 // returns "" for messages that are neither image nor file (stickers, faces).
@@ -384,9 +384,6 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 		}
 	case "tasks":
 		a.listTasks(ctx, session)
-	case "stop":
-		a.agent.Stop(session.ID)
-		a.sendPrivate(ctx, session.PeerID, "已停止")
 	case "status":
 		a.sendPrivate(ctx, session.PeerID, a.statusText())
 	default:
@@ -516,7 +513,6 @@ const groupHelp = `群聊命令（仅主人）：
 const privateHelp = `私聊命令：
 /clear            清空私聊历史
 /cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
-/stop             停止前台当前的处理
 /tasks            查看任务
 /status           查看运行状态
 /help             帮助`

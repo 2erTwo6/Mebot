@@ -574,7 +574,7 @@ func (w *sessionWorker) handleUser(t turn) {
 		return
 	}
 	images = m.waitForImageDownload(ctx, history, images)
-	system := m.frontdeskSystem(w.sessionID)
+	system := m.frontdeskSystem()
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	baseLen := len(messages)
 	text, reasoning, transcript, err := m.runFrontdesk(ctx, session, messages)
@@ -586,9 +586,11 @@ func (w *sessionWorker) handleUser(t turn) {
 	}
 	if err != nil {
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "message", t.messageID, "err", err)
+		m.persistFrontdeskFailureTrace(w.sessionID, t.messageID, transcript[baseLen:], err)
 		m.sendError(ctx, session.PeerID, err)
 		return
 	}
+	m.persistFrontdeskToolTrace(w.sessionID, t.messageID, transcript[baseLen:])
 	m.sendReply(ctx, w.sessionID, session.PeerID, text, reasoning)
 }
 
@@ -601,9 +603,10 @@ func (w *sessionWorker) handleNotice(text string) {
 		w.finishTurn()
 	}()
 	stoppedPersisted := false
+	var noticeMessageID int64
 	defer func() {
 		if w.wasStopped() && !stoppedPersisted {
-			m.persistInterruptedFrontdeskTrace(w.sessionID, 0, nil)
+			m.persistInterruptedFrontdeskTrace(w.sessionID, noticeMessageID, nil)
 		}
 	}()
 	session, err := m.store.GetSession(ctx, w.sessionID)
@@ -611,27 +614,32 @@ func (w *sessionWorker) handleNotice(text string) {
 		m.log.Error("load private session", "session", w.sessionID, "err", err)
 		return
 	}
+	noticeMessageID = m.persistSystemNotice(session, text)
 	history, images, err := m.loadHistory(ctx, w.sessionID)
 	if err != nil {
 		m.log.Error("load history for notice", "err", err)
 	}
 	images = m.waitForImageDownload(ctx, history, images)
-	system := m.frontdeskSystem(w.sessionID)
+	system := m.frontdeskSystem()
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
-	messages = append(messages, llm.UserText("[系统通知]\n"+text))
+	if noticeMessageID == 0 {
+		messages = append(messages, llm.UserText("[系统通知]\n"+text))
+	}
 	baseLen := len(messages)
 	out, reasoning, transcript, err := m.runFrontdesk(ctx, session, messages)
 	if w.wasStopped() {
 		m.log.Info("frontdesk notice stopped", "session", w.sessionID)
-		m.persistInterruptedFrontdeskTrace(w.sessionID, 0, transcript[baseLen:])
+		m.persistInterruptedFrontdeskTrace(w.sessionID, noticeMessageID, transcript[baseLen:])
 		stoppedPersisted = true
 		return
 	}
 	if err != nil {
 		m.log.Error("frontdesk notice failed", "session", w.sessionID, "notice", truncate(text, 300), "err", err)
+		m.persistFrontdeskFailureTrace(w.sessionID, noticeMessageID, transcript[baseLen:], err)
 		m.sendError(ctx, session.PeerID, err)
 		return
 	}
+	m.persistFrontdeskToolTrace(w.sessionID, noticeMessageID, transcript[baseLen:])
 	m.sendReply(ctx, w.sessionID, session.PeerID, out, reasoning)
 }
 
@@ -682,15 +690,109 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 
 const stoppedReply = "已停止"
 
+// persistSystemNotice stores a task notification as a normal user-role
+// conversation message so it remains visible in later model turns.
+func (m *Manager) persistSystemNotice(session *model.Session, text string) int64 {
+	if session == nil || strings.TrimSpace(text) == "" {
+		return 0
+	}
+	now := store.NowMS()
+	msg := &model.Message{
+		SessionID:  session.ID,
+		Role:       "user",
+		SenderName: "system",
+		Parts:      []model.Part{{Type: model.PartText, Text: "[系统通知]\n" + text}},
+		EventTime:  now,
+		CreatedAt:  now,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, _, err := m.store.InsertMessageWithImages(ctx, msg, nil)
+	if err != nil {
+		m.log.Error("persist system notice", "session", session.ID, "err", err)
+		return 0
+	}
+	return id
+}
+
+// persistFrontdeskFailureTrace preserves the partial turn and the exact error
+// text that was sent to the user, so a later turn can explain what happened.
+func (m *Manager) persistFrontdeskFailureTrace(sessionID string, targetMessageID int64, transcript []llm.Message, runErr error) {
+	if runErr == nil {
+		return
+	}
+	trace := append([]llm.Message(nil), transcript...)
+	trace = append(trace, llm.UserText("[系统错误]\n"+runErr.Error()))
+	trace = append(trace, llm.Message{Role: "assistant", Content: "出错了：" + runErr.Error()})
+	m.storeFrontdeskTrace(sessionID, targetMessageID, trace)
+}
+
 // persistInterruptedFrontdeskTrace keeps the partial tool-call history of a
-// stopped turn in the model context. For user turns it is attached to the
-// message that triggered the turn, so the stored conversation has no extra
-// visible assistant message. A system-notice turn has no such message, so a
-// synthetic context-only assistant row is inserted instead.
+// stopped turn in the model context. It is attached to the user message that
+// triggered the turn, or to the persisted system-notice message.
 func (m *Manager) persistInterruptedFrontdeskTrace(sessionID string, targetMessageID int64, transcript []llm.Message) {
 	transcript = appendInterruptedInstruction(transcript)
 	transcript = append(transcript, llm.Message{Role: "assistant", Content: stoppedReply})
+	m.storeFrontdeskTrace(sessionID, targetMessageID, transcript)
+}
 
+// persistFrontdeskToolTrace keeps successful frontdesk tool calls and their
+// results in the next turn's model context. The final assistant answer is
+// persisted separately as a normal chat message.
+func (m *Manager) persistFrontdeskToolTrace(sessionID string, targetMessageID int64, transcript []llm.Message) {
+	if len(transcript) > 0 {
+		last := transcript[len(transcript)-1]
+		if last.Role == "assistant" && len(last.ToolCalls) == 0 {
+			transcript = transcript[:len(transcript)-1]
+		}
+	}
+	hasToolActivity := false
+	for _, msg := range transcript {
+		if msg.Role == "tool" || len(msg.ToolCalls) > 0 {
+			hasToolActivity = true
+			break
+		}
+	}
+	if !hasToolActivity {
+		return
+	}
+	m.storeFrontdeskTrace(sessionID, targetMessageID, transcript)
+}
+
+func (m *Manager) storeFrontdeskTrace(sessionID string, targetMessageID int64, transcript []llm.Message) {
+	raw, err := marshalContextTrace(transcript)
+	if err != nil {
+		m.log.Error("marshal frontdesk trace", "session", sessionID, "err", err)
+		return
+	}
+	if raw == "" {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if targetMessageID != 0 {
+		if err := m.store.SetMessageContextTrace(ctx, targetMessageID, raw); err == nil {
+			return
+		} else {
+			m.log.Error("store frontdesk trace", "session", sessionID, "message", targetMessageID, "err", err)
+		}
+	}
+	msg := &model.Message{
+		SessionID:    sessionID,
+		Role:         "assistant",
+		SenderName:   m.cfg.BotName,
+		Parts:        []model.Part{},
+		CreatedAt:    store.NowMS(),
+		EventTime:    store.NowMS(),
+		ContextTrace: raw,
+	}
+	if _, _, err := m.store.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		m.log.Error("insert frontdesk trace", "session", sessionID, "err", err)
+	}
+}
+
+func marshalContextTrace(transcript []llm.Message) (string, error) {
 	trace := make([]model.ContextTraceMessage, 0, len(transcript))
 	for _, msg := range transcript {
 		item := model.ContextTraceMessage{
@@ -711,31 +813,9 @@ func (m *Manager) persistInterruptedFrontdeskTrace(sessionID string, targetMessa
 	}
 	raw, err := json.Marshal(trace)
 	if err != nil {
-		m.log.Error("marshal interrupted frontdesk trace", "session", sessionID, "err", err)
-		return
+		return "", err
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if targetMessageID != 0 {
-		if err := m.store.SetMessageContextTrace(ctx, targetMessageID, string(raw)); err == nil {
-			return
-		} else {
-			m.log.Error("store interrupted frontdesk trace", "session", sessionID, "message", targetMessageID, "err", err)
-		}
-	}
-	msg := &model.Message{
-		SessionID:    sessionID,
-		Role:         "assistant",
-		SenderName:   m.cfg.BotName,
-		Parts:        []model.Part{},
-		CreatedAt:    store.NowMS(),
-		EventTime:    store.NowMS(),
-		ContextTrace: string(raw),
-	}
-	if _, _, err := m.store.InsertMessageWithImages(ctx, msg, nil); err != nil {
-		m.log.Error("insert interrupted frontdesk trace", "session", sessionID, "err", err)
-	}
+	return string(raw), nil
 }
 
 func traceContentText(content any) string {

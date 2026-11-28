@@ -53,8 +53,8 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2,
 			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
-			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096,
-			MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096,
+			MaxFileBytes:   1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -183,8 +183,8 @@ func TestPrivateReplyAndHistory(t *testing.T) {
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2,
 			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
-			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096,
-			MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096,
+			MaxFileBytes:   1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -304,7 +304,7 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2, TaskTimeout: config.Duration(5 * time.Second),
-			AskTimeout: config.Duration(5 * time.Second), FrontdeskBashTimeout: config.Duration(2 * time.Second),
+			AskTimeout:     config.Duration(5 * time.Second),
 			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -415,7 +415,7 @@ func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
-			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -483,7 +483,7 @@ func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
 	}
 }
 
-func TestPrivateBusyAndStop(t *testing.T) {
+func TestPrivateBusyGuard(t *testing.T) {
 	st, _ := store.Open(t.TempDir() + "/test.db")
 	defer st.Close()
 	var gateMu sync.Mutex
@@ -523,7 +523,7 @@ func TestPrivateBusyAndStop(t *testing.T) {
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
-			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -600,9 +600,9 @@ func TestPrivateBusyAndStop(t *testing.T) {
 
 	send(43, "第三条")
 	<-entered
-	send(44, "/stop")
-	if got := readText(); got != "已停止" {
-		t.Fatalf("stop reply = %q", got)
+	openGate()
+	if got := readText(); got != "回答" {
+		t.Fatalf("third reply = %q", got)
 	}
 
 	time.Sleep(100 * time.Millisecond)
@@ -613,27 +613,17 @@ func TestPrivateBusyAndStop(t *testing.T) {
 	max, _ := st.MaxMessageID(ctx, sess.ID)
 	msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 50)
 	var users, assistants int
-	var stopTrace string
 	for _, m := range msgs {
 		if m.Role == "user" {
 			users++
 			if m.PlainText() == "第二条" {
 				t.Fatal("busy message must not enter context")
 			}
-			if m.PlainText() == "第三条" {
-				stopTrace = m.ContextTrace
-			}
 		} else {
 			assistants++
 		}
 	}
-	if users != 2 || assistants != 1 {
+	if users != 2 || assistants != 2 {
 		t.Fatalf("users=%d assistants=%d msgs=%#v", users, assistants, msgs)
-	}
-	if !strings.Contains(stopTrace, "用户刚刚打断了你的操作。这通常说明用户已经对等待感到烦躁，无论进展如何，你都需要立刻回应用户，在得到许可前，不得继续调用任何工具") {
-		t.Fatalf("missing interruption trace: %q", stopTrace)
-	}
-	if !strings.Contains(stopTrace, "已停止") {
-		t.Fatalf("missing stopped reply in trace: %q", stopTrace)
 	}
 }
