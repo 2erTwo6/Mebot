@@ -364,11 +364,11 @@ func defaults() *Config {
 			Outbox:               "./data/outbox",
 			OutboxMount:          "/outbox",
 			MaxParallelTasks:     5,
-			FrontdeskSteps:       100,
-			MaxSteps:             500,
+			FrontdeskSteps:       0,
+			MaxSteps:             0,
 			TaskTimeout:          Duration(30 * time.Minute),
 			AskTimeout:           Duration(30 * time.Minute),
-			RevokeSteps:          500,
+			RevokeSteps:          0,
 			FrontdeskBashTimeout: Duration(120 * time.Second),
 			MaxOutputBytes:       32768,
 			MaxFileBytes:         20 << 20,
@@ -459,11 +459,11 @@ func (c *Config) Validate() error {
 	if c.Agent.MaxParallelTasks <= 0 {
 		c.Agent.MaxParallelTasks = 5
 	}
-	if c.Agent.FrontdeskSteps <= 0 {
-		c.Agent.FrontdeskSteps = 100
+	if c.Agent.FrontdeskSteps < 0 {
+		c.Agent.FrontdeskSteps = 0
 	}
-	if c.Agent.MaxSteps <= 0 {
-		c.Agent.MaxSteps = 500
+	if c.Agent.MaxSteps < 0 {
+		c.Agent.MaxSteps = 0
 	}
 	if c.Agent.TaskTimeout <= 0 {
 		c.Agent.TaskTimeout = Duration(30 * time.Minute)
@@ -471,8 +471,8 @@ func (c *Config) Validate() error {
 	if c.Agent.AskTimeout <= 0 {
 		c.Agent.AskTimeout = Duration(30 * time.Minute)
 	}
-	if c.Agent.RevokeSteps <= 0 {
-		c.Agent.RevokeSteps = 500
+	if c.Agent.RevokeSteps < 0 {
+		c.Agent.RevokeSteps = 0
 	}
 	if c.Agent.FrontdeskBashTimeout <= 0 {
 		c.Agent.FrontdeskBashTimeout = Duration(120 * time.Second)

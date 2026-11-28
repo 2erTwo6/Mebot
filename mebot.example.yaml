@@ -103,11 +103,12 @@ agent:
   outbox_mount: /outbox
   # 同时是后台 worker 的并发槽位：满了 dispatch 会直接报忙。
   max_parallel_tasks: 5
-  frontdesk_steps: 100
-  max_steps: 500
+  # 0 表示不限制工具循环轮数（只受 task_timeout 等时间约束）
+  frontdesk_steps: 0
+  max_steps: 0
   task_timeout: 30m
   ask_timeout: 30m
-  revoke_steps: 500
+  revoke_steps: 0
   frontdesk_bash_timeout: 120s
   max_output_bytes: 32768
   max_file_bytes: 20971520

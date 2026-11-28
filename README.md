@@ -221,7 +221,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `llm.vlm` | 图片转述模型；仅 `image.caption.enabled: true` 时需要 |
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
-| `agent.*` | worker 并发（5）、前台/后台步数（100/500）、超时、工作区、outbox 与文件大小上限 |
+| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox 与文件大小上限 |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
 
