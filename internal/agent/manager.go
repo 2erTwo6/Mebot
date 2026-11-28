@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -455,6 +456,7 @@ func (w *sessionWorker) handleUser(t turn) {
 		m.log.Error("load private history", "err", err)
 		return
 	}
+	images = m.waitForImageDownload(ctx, history, images)
 	system := m.frontdeskSystem(w.sessionID)
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
 	text, reasoning, err := m.runFrontdesk(ctx, session, messages)
@@ -483,6 +485,7 @@ func (w *sessionWorker) handleNotice(text string) {
 	if err != nil {
 		m.log.Error("load history for notice", "err", err)
 	}
+	images = m.waitForImageDownload(ctx, history, images)
 	system := m.frontdeskSystem(w.sessionID)
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
 	messages = append(messages, llm.UserText("[系统通知]\n"+text))
@@ -601,6 +604,55 @@ func (m *Manager) RevokeAllActive(ctx context.Context, sessionID string) (int, e
 		}
 	}
 	return n, nil
+}
+
+// waitForImageDownload gives the media pipeline a short grace period for the
+// newest images, so an image and its question sent back-to-back still reach
+// the model together. It never waits longer than eight seconds.
+func (m *Manager) waitForImageDownload(ctx context.Context, msgs []model.Message, images map[string]model.ImageAsset) map[string]model.ImageAsset {
+	ids := make([]string, 0, 4)
+	for i := len(msgs) - 1; i >= 0 && i >= len(msgs)-3; i-- {
+		for _, p := range msgs[i].Parts {
+			if p.Type == model.PartImage && p.ImageID != "" {
+				ids = append(ids, p.ImageID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return images
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		pending := false
+		for _, id := range ids {
+			a, ok := images[id]
+			if ok && imageTerminal(a.Status) {
+				continue
+			}
+			if fresh, err := m.store.GetImage(ctx, id); err == nil && fresh != nil {
+				images[id] = *fresh
+				a = *fresh
+			}
+			if !imageTerminal(a.Status) {
+				pending = true
+			}
+		}
+		if !pending {
+			return images
+		}
+		if time.Now().After(deadline) {
+			return images
+		}
+		select {
+		case <-ctx.Done():
+			return images
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func imageTerminal(status string) bool {
+	return status == model.ImageDone || status == model.ImageDuplicate || status == model.ImageFailed
 }
 
 // taskRun is the in-memory handle for one executing task.
