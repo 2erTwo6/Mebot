@@ -60,9 +60,10 @@ func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Mes
 			last = resp.Content
 		}
 		messages = append(messages, llm.Message{
-			Role:      "assistant",
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
+			Role:             "assistant",
+			Content:          resp.Content,
+			ReasoningContent: resp.ReasoningContent,
+			ToolCalls:        resp.ToolCalls,
 		})
 		if len(resp.ToolCalls) == 0 {
 			return resp.Content, messages, usage, nil

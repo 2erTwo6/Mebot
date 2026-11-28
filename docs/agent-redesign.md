@@ -51,6 +51,8 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 | `read_image` | 读取本地图片；工具结果只放文本占位，图片作为下一条 user 消息注入 |
 | `ask` | 向前台提问；内存阻塞等待，`agent.ask_timeout` 超时后返回"等待超时" |
 
+模型返回的 `reasoning_content` 会随 assistant 消息原样回传，保证工具循环内推理模型的上下文连续；它也会写进 agent_runs 的 transcript，撤回恢复时可以续用。
+
 worker 系统提示要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
 补进通知里。
 

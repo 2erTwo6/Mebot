@@ -27,6 +27,9 @@ type Message struct {
 	Name       string     `json:"name,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+	// ReasoningContent echoes a reasoning model's chain of thought back to the
+	// provider on the next request, as required by some tool-calling APIs.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // ContentPart is a multimodal content part.
@@ -77,11 +80,12 @@ type Usage struct {
 
 // Response is the normalized provider response.
 type Response struct {
-	Content      string
-	ToolCalls    []ToolCall
-	FinishReason string
-	Usage        Usage
-	Model        string
+	Content          string
+	ReasoningContent string
+	ToolCalls        []ToolCall
+	FinishReason     string
+	Usage            Usage
+	Model            string
 }
 
 // Request is a provider-neutral completion request.
@@ -282,11 +286,12 @@ func (c *Client) once(ctx context.Context, payload []byte) (*Response, bool, err
 	}
 	choice := parsed.Choices[0]
 	resp := &Response{
-		Content:      contentText(choice.Message.Content),
-		ToolCalls:    choice.Message.ToolCalls,
-		FinishReason: choice.FinishReason,
-		Usage:        parsed.Usage,
-		Model:        parsed.Model,
+		Content:          contentText(choice.Message.Content),
+		ReasoningContent: choice.Message.ReasoningContent,
+		ToolCalls:        choice.Message.ToolCalls,
+		FinishReason:     choice.FinishReason,
+		Usage:            parsed.Usage,
+		Model:            parsed.Model,
 	}
 	c.log.Debug("llm completion", "duration_ms", time.Since(start).Milliseconds(),
 		"prompt_tokens", resp.Usage.PromptTokens, "completion_tokens", resp.Usage.CompletionTokens,

@@ -101,3 +101,35 @@ func TestNoRetryOnUnauthorized(t *testing.T) {
 		t.Fatalf("calls = %d", calls.Load())
 	}
 }
+
+func TestReasoningContentRoundTrip(t *testing.T) {
+	var sawReasoning bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []Message `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "assistant" && m.ReasoningContent != "" {
+				sawReasoning = true
+			}
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok","reasoning_content":"先想一想"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+	c := New(config.Endpoint{BaseURL: srv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
+	resp, err := c.Complete(context.Background(), Request{Messages: []Message{
+		UserText("hi"),
+		{Role: "assistant", ReasoningContent: "上一轮的思考", ToolCalls: []ToolCall{{ID: "c1"}}},
+		ToolResult("c1", "done"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ReasoningContent != "先想一想" {
+		t.Fatalf("reasoning = %q", resp.ReasoningContent)
+	}
+	if !sawReasoning {
+		t.Fatal("reasoning_content was not echoed to the provider")
+	}
+}
