@@ -38,7 +38,7 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 			Allow:    []int64{123},
 			Triggers: config.TriggerConfig{Mention: true, ReplyToBot: true, IgnoreAtAll: true},
 			Reply:    config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context:  config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+			Context:  config.ContextConfig{MaxMessages: 100},
 		},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", SupportsVision: false,
@@ -170,7 +170,7 @@ func TestPrivateReplyAndHistory(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100}},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxMessages: 100}},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
 			Private: config.PrivateLLM{
@@ -292,7 +292,7 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100}},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxMessages: 100}},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
 			Private: config.PrivateLLM{

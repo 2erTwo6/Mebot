@@ -104,9 +104,8 @@ type ReplyConfig struct {
 	Cooldown Duration `yaml:"cooldown"`
 }
 
-// ContextConfig bounds the group prompt.
+// ContextConfig bounds how many recent group messages are loaded.
 type ContextConfig struct {
-	MaxTokens   int `yaml:"max_tokens"`
 	MaxMessages int `yaml:"max_messages"`
 }
 
@@ -315,7 +314,6 @@ func defaults() *Config {
 				Cooldown: Duration(8 * time.Second),
 			},
 			Context: ContextConfig{
-				MaxTokens:   12000,
 				MaxMessages: 300,
 			},
 			Proactive: ProactiveConfig{
@@ -409,9 +407,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Groups.Reply.Cooldown < 0 {
 		return fmt.Errorf("groups.reply.cooldown must not be negative")
-	}
-	if c.Groups.Context.MaxTokens <= 0 {
-		c.Groups.Context.MaxTokens = 12000
 	}
 	if c.Groups.Context.MaxMessages <= 0 {
 		c.Groups.Context.MaxMessages = 300

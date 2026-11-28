@@ -55,7 +55,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 
 发送给 QQ 的文本会先洗掉 Markdown 标识（标题、加粗、列表、代码围栏、链接等），但数据库里保存的仍是原始 Markdown，后续上下文照常带格式。
 
-私聊还会把每一轮前台回复的思维内容写进 `messages.reasoning`，之后每一轮请求都把历史里 assistant 的 `reasoning_content` 一起带上（群聊不存也不回传）。token 预算会把 reasoning 计入估算。
+私聊还会把每一轮前台回复的思维内容写进 `messages.reasoning`，之后每一轮请求都把历史里 assistant 的 `reasoning_content` 一起带上（群聊不存也不回传）。历史不做 token 裁剪，也不会按 100 条截断；上下文有多长就发多长。
 
 worker 系统提示要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
 补进通知里。
@@ -65,6 +65,10 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 ### API 请求体
 
 请求只带 `model`、`messages` 和 `tools`，不发送 `max_tokens`、`temperature`、`top_p`、`tool_choice` 等任何采样或上限参数；token 上限完全由服务端模型决定。
+
+### 失败处理
+
+模型报错或返回空内容时，直接把你收到的错误原文发给用户（前缀“出错了：”），不再有“我在，但这次没生成回复”这类兜底话术。
 
 ### 触发规则
 

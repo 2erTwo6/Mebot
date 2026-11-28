@@ -64,7 +64,7 @@ func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
 			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+			Context: config.ContextConfig{MaxMessages: 100},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: true}},
 		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
@@ -215,7 +215,7 @@ func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
 			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+			Context: config.ContextConfig{MaxMessages: 100},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: false}},
 		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
@@ -285,7 +285,7 @@ func TestGroupReplyStripsMarkdownForSendButKeepsHistory(t *testing.T) {
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
 			Reply:   config.ReplyConfig{Cooldown: 0},
-			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+			Context: config.ContextConfig{MaxMessages: 100},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{}},
 		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},

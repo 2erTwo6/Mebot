@@ -29,8 +29,7 @@ groups:
     at_sender: false     # 是否额外 @ 发送者
     cooldown: 8s         # 同群两次回复的最小间隔
   context:
-    max_tokens: 12000    # 群 prompt 的近似 token 预算
-    max_messages: 300    # 群 prompt 最多携带的最近消息数
+    max_messages: 300    # 群 prompt 最多携带的最近消息数；0 = 不限制
   proactive:
     enabled: false       # 主动接话默认关闭，避免刷屏
     check_interval: 1m

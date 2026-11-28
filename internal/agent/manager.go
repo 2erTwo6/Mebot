@@ -458,16 +458,11 @@ func (w *sessionWorker) handleUser(t turn) {
 	}
 	images = m.waitForImageDownload(ctx, history, images)
 	system := m.frontdeskSystem(w.sessionID)
-	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
+	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	text, reasoning, err := m.runFrontdesk(ctx, session, messages)
-	if err == nil && strings.TrimSpace(text) == "" {
-		m.log.Warn("empty frontdesk reply; sending fallback", "session", w.sessionID)
-		text = "我在，但这次没生成回复。你再说一次？"
-		reasoning = ""
-	}
 	if err != nil {
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "err", err)
-		_, _ = m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text("处理失败：" + shortErr(err))})
+		m.sendError(ctx, session.PeerID, err)
 		return
 	}
 	m.sendReply(ctx, w.sessionID, session.PeerID, text, reasoning)
@@ -487,11 +482,12 @@ func (w *sessionWorker) handleNotice(text string) {
 	}
 	images = m.waitForImageDownload(ctx, history, images)
 	system := m.frontdeskSystem(w.sessionID)
-	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
+	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	messages = append(messages, llm.UserText("[系统通知]\n"+text))
 	out, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
 		m.log.Error("frontdesk notice failed", "session", w.sessionID, "err", err)
+		m.sendError(ctx, session.PeerID, err)
 		return
 	}
 	m.sendReply(ctx, w.sessionID, session.PeerID, out, reasoning)
@@ -499,6 +495,20 @@ func (w *sessionWorker) handleNotice(text string) {
 
 // sendReply sends the frontdesk's answer and records it as one assistant
 // message so the next turn sees it.
+// sendError surfaces provider or agent failures verbatim instead of hiding
+// them behind a canned reply.
+func (m *Manager) sendError(ctx context.Context, peerID int64, err error) {
+	if peerID == 0 || err == nil {
+		return
+	}
+	for _, chunk := range splitText("出错了："+err.Error(), 3500) {
+		if _, serr := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(chunk)}); serr != nil {
+			m.log.Error("send error message", "user_id", peerID, "err", serr)
+			return
+		}
+	}
+}
+
 func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64, text, reasoning string) {
 	text = strings.TrimSpace(text)
 	if text == "" || peerID == 0 {
@@ -533,7 +543,7 @@ func (m *Manager) loadHistory(ctx context.Context, sessionID string) ([]model.Me
 	if err != nil {
 		return nil, nil, err
 	}
-	msgs, err := m.store.ListMessagesUpTo(ctx, sessionID, maxID, 100)
+	msgs, err := m.store.ListMessagesUpTo(ctx, sessionID, maxID, 0)
 	if err != nil {
 		return nil, nil, err
 	}

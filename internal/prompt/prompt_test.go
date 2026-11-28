@@ -26,7 +26,7 @@ func TestBuildGroupUsesCaptionAndSenderMetadata(t *testing.T) {
 	}
 	msgsOut := BuildGroup(msgs, GroupOptions{
 		BotName: "Mebot", GroupName: "群", GroupID: 1, SelfID: 999,
-		Now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), MaxTokens: 5000,
+		Now:            time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
 		SupportsVision: true, Images: images,
 		Trigger: model.Trigger{Reason: model.TriggerMention, SenderName: "小红"},
 	})
@@ -61,12 +61,12 @@ func TestBuildGroupPendingImageVisionAndFallback(t *testing.T) {
 	images := map[string]model.ImageAsset{
 		"img": {ID: "img", Status: model.ImagePendingCaption, LocalPath: imgPath, MIME: "image/jpeg"},
 	}
-	withVision := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, MaxTokens: 5000, SupportsVision: true, Images: images})
+	withVision := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: true, Images: images})
 	parts, ok := withVision[len(withVision)-1].Content.([]llm.ContentPart)
 	if !ok || len(parts) < 2 || parts[1].ImageURL == nil {
 		t.Fatalf("expected image part, got %#v", withVision[len(withVision)-1].Content)
 	}
-	without := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, MaxTokens: 5000, SupportsVision: false, Images: images})
+	without := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: false, Images: images})
 	text, _ := without[len(without)-1].Content.(string)
 	if !strings.Contains(text, "转述处理中") {
 		t.Fatalf("expected placeholder, got %q", text)
@@ -78,13 +78,13 @@ func TestBuildGroupPersona(t *testing.T) {
 		Parts: []model.Part{{Type: model.PartText, Text: "hi"}}}}
 	out := BuildGroup(msgs, GroupOptions{
 		BotName: "2erTwo7", Persona: "网感强，爱调侃，不要句号",
-		GroupID: 1, MaxTokens: 5000,
+		GroupID: 1,
 	})
 	system, _ := out[0].Content.(string)
 	if !strings.Contains(system, "人设与说话风格") || !strings.Contains(system, "不要句号") {
 		t.Fatalf("system missing persona: %q", system)
 	}
-	plain := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, MaxTokens: 5000})
+	plain := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
 	if strings.Contains(plain[0].Content.(string), "人设与说话风格") {
 		t.Fatal("empty persona must not add a section")
 	}
@@ -98,7 +98,7 @@ func TestBuildPrivateRendersFilePath(t *testing.T) {
 			FilePath: "/data/files/x/a.txt", FileSize: 3,
 		}},
 	}}
-	out := BuildPrivate("sys", msgs, nil, false, 0)
+	out := BuildPrivate("sys", msgs, nil, false)
 	if len(out) < 2 {
 		t.Fatalf("messages = %#v", out)
 	}
@@ -113,7 +113,7 @@ func TestBuildPrivateKeepsAssistantReasoning(t *testing.T) {
 		{Role: "user", Parts: []model.Part{{Type: model.PartText, Text: "问题"}}},
 		{Role: "assistant", Reasoning: "之前的思考", Parts: []model.Part{{Type: model.PartText, Text: "答案"}}},
 	}
-	out := BuildPrivate("sys", msgs, nil, false, 0)
+	out := BuildPrivate("sys", msgs, nil, false)
 	if len(out) != 3 {
 		t.Fatalf("messages = %#v", out)
 	}

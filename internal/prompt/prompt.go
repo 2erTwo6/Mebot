@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/2erTwo6/mebot/internal/llm"
@@ -23,7 +22,6 @@ type GroupOptions struct {
 	GroupID          int64
 	SelfID           int64
 	Now              time.Time
-	MaxTokens        int
 	MaxMessages      int
 	SupportsVision   bool
 	MaxImages        int
@@ -120,7 +118,6 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 	if hint != "" {
 		out = appendHint(out, hint)
 	}
-	out = trimToBudget(out, opts.MaxTokens)
 	if opts.MaxMessages > 0 && len(out) > opts.MaxMessages+1 {
 		out = append([]llm.Message{out[0]}, out[len(out)-opts.MaxMessages:]...)
 	}
@@ -269,76 +266,6 @@ func appendHint(messages []llm.Message, hint string) []llm.Message {
 	return append(messages, llm.UserText(hint))
 }
 
-// trimToBudget drops oldest messages until the estimated token count fits.
-// The system prompt and the newest message are always preserved.
-func trimToBudget(messages []llm.Message, maxTokens int) []llm.Message {
-	if maxTokens <= 0 || len(messages) <= 2 {
-		return messages
-	}
-	total := EstimateMessages(messages)
-	if total <= maxTokens {
-		return messages
-	}
-	start := 1
-	for start < len(messages)-1 && total > maxTokens {
-		total -= EstimateMessage(messages[start])
-		start++
-	}
-	out := make([]llm.Message, 0, len(messages)-start+1)
-	out = append(out, messages[0])
-	out = append(out, messages[start:]...)
-	return out
-}
-
-// EstimateMessages approximates the prompt token count.
-func EstimateMessages(messages []llm.Message) int {
-	total := 0
-	for _, m := range messages {
-		total += EstimateMessage(m)
-	}
-	return total
-}
-
-// EstimateMessage approximates one message's token count, including a
-// conservative allowance for images.
-func EstimateMessage(m llm.Message) int {
-	n := 4
-	switch c := m.Content.(type) {
-	case string:
-		n += EstimateText(c)
-	case []llm.ContentPart:
-		for _, p := range c {
-			if p.Type == "text" {
-				n += EstimateText(p.Text)
-			} else if p.Type == "image_url" {
-				n += 300
-			}
-		}
-	}
-	if len(m.ToolCalls) > 0 {
-		n += 20 * len(m.ToolCalls)
-	}
-	if m.ReasoningContent != "" {
-		n += EstimateText(m.ReasoningContent)
-	}
-	return n
-}
-
-// EstimateText is a deliberately simple heuristic: CJK runes count as one
-// token, ASCII as roughly four characters per token.
-func EstimateText(s string) int {
-	cjk, other := 0, 0
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
-			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
-			cjk++
-		} else {
-			other++
-		}
-	}
-	return cjk + (other+3)/4
-}
-
 func fileText(p model.Part) string {
 	name := strings.TrimSpace(p.FileName)
 	if name == "" {
@@ -378,7 +305,7 @@ func derefInt64(v *int64) int64 {
 // BuildPrivate renders a private chat history. User images are sent as raw
 // images when the orchestrator supports vision; otherwise their VLM caption is
 // used, with a placeholder as the last resort.
-func BuildPrivate(system string, messages []model.Message, images map[string]model.ImageAsset, supportsVision bool, maxTokens int) []llm.Message {
+func BuildPrivate(system string, messages []model.Message, images map[string]model.ImageAsset, supportsVision bool) []llm.Message {
 	out := []llm.Message{llm.SystemText(system)}
 	imagesUsed := 0
 	for _, m := range messages {
@@ -427,7 +354,7 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 		}
 		out = append(out, llm.Message{Role: "user", Content: normalizeContent(parts)})
 	}
-	return trimToBudget(out, maxTokens)
+	return out
 }
 
 func resolvePrivateImage(id string, images map[string]model.ImageAsset, supportsVision bool) (text, imageURL string) {

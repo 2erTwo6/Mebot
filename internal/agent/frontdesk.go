@@ -98,7 +98,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 		})
 		if len(resp.ToolCalls) == 0 {
 			if strings.TrimSpace(resp.Content) == "" {
-				m.log.Warn("frontdesk returned empty content", "finish_reason", resp.FinishReason)
+				return "", "", fmt.Errorf("模型返回空内容（finish_reason=%s）", resp.FinishReason)
 			}
 			return resp.Content, resp.ReasoningContent, nil
 		}

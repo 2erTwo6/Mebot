@@ -257,7 +257,6 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		GroupID:        w.groupID,
 		SelfID:         t.SelfID,
 		Now:            time.Now(),
-		MaxTokens:      w.engine.cfg.Groups.Context.MaxTokens,
 		MaxMessages:    w.engine.cfg.Groups.Context.MaxMessages,
 		SupportsVision: w.engine.cfg.LLM.Group.SupportsVision,
 		MaxImages:      w.engine.cfg.Image.Caption.MaxImagesPerRequest,
