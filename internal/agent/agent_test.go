@@ -278,6 +278,11 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 	if !strings.Contains(system, "人设与说话风格") || !strings.Contains(system, "主人是 owner") {
 		t.Fatalf("persona missing from frontdesk system: %q", system)
 	}
+	for _, want := range []string{"无权质疑后台 worker", "不要自行辟谣", "派新的后台任务去查证"} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("frontdesk system missing %q: %q", want, system)
+		}
+	}
 	for _, dynamic := range []string{"昵称：", "运行中的任务", "等待回答的询问", "当前时间：", "当前时间（北京时间）", "当前没有运行中的任务"} {
 		if strings.Contains(system, dynamic) {
 			t.Fatalf("dynamic value %q leaked into frontdesk system: %q", dynamic, system)

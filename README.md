@@ -168,7 +168,7 @@ go build -o bin/mebot ./cmd/mebot
 
 私聊由两个角色组成：
 
-1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。
+1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。前台无权质疑后台 worker 返回的信息真假，也不自行辟谣；用户要求核实或辟谣时，前台再派新的后台任务去查证并转述结果。
 2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。默认工具三个：
    - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
