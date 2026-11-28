@@ -26,6 +26,9 @@ func (m *Manager) frontdeskSystem() string {
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
 - 需要催促、补充要求或改变方向时，用 interject 传话；worker 会在下一次模型调用前看到。
 - 用户明确要求撤回/还原某个任务时，用 interject 并把 cancel 设为 true；任务会走恢复流程，最终状态记为“已撤回”。
+- 用户要求「每天/每周/几点/过几小时」等定时或重复执行时，用 schedule_task 创建定时任务；到点会自动拉起后台 worker，不要用 dispatch 自己轮询，也不要声称自己会记住时间。
+- 定时任务的 repeat 用 once/daily/weekly/interval，time 用本地 24 小时制 HH:MM。report_after 是从计划执行时间起算的汇报延迟（例如 3h：05:00 执行、08:00 汇报）；任务若超过该时间才完成，则完成后立即汇报。
+- 用户要查看、修改、暂停、启用或删除定时任务时，用 schedule_task 的 list/update/delete，不要只口头答应。
 - 不要试图读取 Mebot 的数据库、配置文件或源码来获取用户身份或内部状态；用户身份已在上方给出。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
 dispatch 的任务提示词建议包含（格式不强制）：
@@ -290,6 +293,8 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 			return "", err
 		}
 		return "回答已送达后台。", nil
+	case "schedule_task":
+		return m.scheduleTool(ctx, session, raw)
 	default:
 		return "未知工具: " + name, nil
 	}
@@ -342,6 +347,43 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 					"answer":  map[string]any{"type": "string", "description": "给 worker 的答案"},
 				},
 				"required": []string{"task_id", "answer"},
+			}),
+		llm.NewTool("schedule_task", "管理定时任务：到点自动拉起后台 worker 执行，支持一次、每天、每周、固定间隔，以及延迟汇报。action=add 新建，list 查看，update 修改/暂停/启用，delete 删除。",
+			map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"add", "list", "update", "delete"},
+						"description": "add=新建，list=查看，update=修改/暂停/启用，delete=删除",
+					},
+					"id": map[string]any{
+						"type":        "string",
+						"description": "定时任务 id 或前缀；update/delete 必填，list 可选（填了看详情）",
+					},
+					"title":  map[string]any{"type": "string", "description": "短标题，仅用于标识"},
+					"prompt": map[string]any{"type": "string", "description": "到点后交给后台 worker 的完整任务提示词，写清目标、路径、步骤和验收标准"},
+					"repeat": map[string]any{
+						"type":        "string",
+						"enum":        []string{"once", "daily", "weekly", "interval"},
+						"description": "once=只执行一次，daily=每天，weekly=每周，interval=每隔一段时间",
+					},
+					"time": map[string]any{"type": "string", "description": "daily/weekly 的执行时间，24 小时制 HH:MM，例如 05:00"},
+					"weekdays": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "weekly 必填：mon..sun 或 1..7，例如 [\"mon\",\"wed\"]",
+					},
+					"at":    map[string]any{"type": "string", "description": "once 必填：本地时间 YYYY-MM-DD HH:MM，日期以用户消息时间戳为基准推算"},
+					"every": map[string]any{"type": "string", "description": "interval 必填：间隔，例如 3h、30m、1h30m"},
+					"report_after": map[string]any{
+						"type":        "string",
+						"description": "从计划执行时间起延迟多久汇报，例如 3h 表示 05:00 执行、08:00 汇报；任务若超过该时间才完成则完成后立即汇报；省略表示完成后立即汇报",
+					},
+					"enabled": map[string]any{"type": "boolean", "description": "update 时 true=启用，false=暂停"},
+					"limit":   map[string]any{"type": "integer", "description": "list 条数，默认 20，上限 100"},
+				},
+				"required": []string{"action"},
 			}),
 	}
 }

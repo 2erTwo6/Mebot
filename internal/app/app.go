@@ -18,6 +18,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/reply"
+	"github.com/2erTwo6/mebot/internal/schedule"
 	"github.com/2erTwo6/mebot/internal/store"
 )
 
@@ -384,6 +385,8 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 		}
 	case "tasks":
 		a.listTasks(ctx, session)
+	case "schedules":
+		a.listSchedules(ctx, session)
 	case "status":
 		a.sendPrivate(ctx, session.PeerID, a.statusText())
 	default:
@@ -405,6 +408,25 @@ func (a *App) listTasks(ctx context.Context, session *model.Session) {
 	var b strings.Builder
 	for _, t := range tasks {
 		fmt.Fprintf(&b, "#%s [%s] %s\n", shortID(t.ID), taskStatusWord(t.Status), t.Title)
+	}
+	a.sendPrivate(ctx, session.PeerID, strings.TrimSpace(b.String()))
+}
+
+func (a *App) listSchedules(ctx context.Context, session *model.Session) {
+	schedules, err := a.store.ListScheduledTasks(ctx, session.ID, 50)
+	if err != nil {
+		a.sendPrivate(ctx, session.PeerID, "读取定时任务失败："+err.Error())
+		return
+	}
+	if len(schedules) == 0 {
+		a.sendPrivate(ctx, session.PeerID, "没有定时任务。")
+		return
+	}
+	var b strings.Builder
+	for i := range schedules {
+		s := &schedules[i]
+		fmt.Fprintf(&b, "#%s %s — %s\n", shortID(s.ID),
+			schedule.DescribeTask(s, a.cfg.Loc), s.Title)
 	}
 	a.sendPrivate(ctx, session.PeerID, strings.TrimSpace(b.String()))
 }
@@ -514,5 +536,6 @@ const privateHelp = `私聊命令：
 /clear            清空私聊历史
 /cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
+/schedules        查看定时任务
 /status           查看运行状态
 /help             帮助`

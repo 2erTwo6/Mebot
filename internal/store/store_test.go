@@ -191,3 +191,85 @@ func TestBashCallsPerTask(t *testing.T) {
 		t.Fatal("calls should be oldest first")
 	}
 }
+
+func TestScheduledTaskCRUDDueAndReport(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+
+	st1 := &model.ScheduledTask{
+		ID: "sched-1", SessionID: s.ID, Title: "早报", Instructions: "汇总新闻",
+		Kind: "daily", TimeOfDay: "05:00", ReportDelaySeconds: 3 * 3600,
+		Enabled: true, NextRunAt: 1000,
+	}
+	if err := st.CreateScheduledTask(ctx, st1); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetScheduledTask(ctx, "sched-1")
+	if err != nil || got == nil {
+		t.Fatalf("get schedule: %v", err)
+	}
+	if got.Title != "早报" || got.Kind != "daily" || got.ReportDelaySeconds != 3*3600 || !got.Enabled {
+		t.Fatalf("schedule = %#v", got)
+	}
+
+	due, err := st.ListDueScheduledTasks(ctx, 2000, 10)
+	if err != nil || len(due) != 1 || due[0].ID != "sched-1" {
+		t.Fatalf("due = %#v err=%v", due, err)
+	}
+	if err := st.AdvanceScheduledTask(ctx, "sched-1", 5000, 2000, "task-1", true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetScheduledTask(ctx, "sched-1")
+	if got.NextRunAt != 5000 || got.LastRunAt != 2000 || got.LastTaskID != "task-1" {
+		t.Fatalf("advanced schedule = %#v", got)
+	}
+	if due, _ := st.ListDueScheduledTasks(ctx, 2000, 10); len(due) != 0 {
+		t.Fatalf("advanced schedule still due: %#v", due)
+	}
+
+	got.Title = "晚报"
+	got.Weekdays = []int{1, 3}
+	if err := st.UpdateScheduledTask(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetScheduledTask(ctx, "sched-1")
+	if got.Title != "晚报" || len(got.Weekdays) != 2 || got.Weekdays[1] != 3 {
+		t.Fatalf("updated schedule = %#v", got)
+	}
+
+	// A finished scheduled task becomes a due report once report_at passes.
+	task := &model.Task{
+		ID: "task-1", SessionID: s.ID, Title: "早报", Status: model.TaskRunning,
+		ScheduleID: "sched-1", ScheduledFor: 1000, ReportAt: 3000,
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishTask(ctx, task.ID, model.TaskFinished, "完成", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if reports, _ := st.ListDueTaskReports(ctx, 2000, 10); len(reports) != 0 {
+		t.Fatalf("report should not be due yet: %#v", reports)
+	}
+	reports, err := st.ListDueTaskReports(ctx, 3000, 10)
+	if err != nil || len(reports) != 1 {
+		t.Fatalf("reports = %#v err=%v", reports, err)
+	}
+	if reports[0].ScheduleID != "sched-1" || reports[0].Result != "完成" {
+		t.Fatalf("report = %#v", reports[0])
+	}
+	if err := st.MarkTaskReported(ctx, task.ID, 3001); err != nil {
+		t.Fatal(err)
+	}
+	if reports, _ := st.ListDueTaskReports(ctx, 4000, 10); len(reports) != 0 {
+		t.Fatalf("reported task still due: %#v", reports)
+	}
+
+	if err := st.DeleteScheduledTask(ctx, "sched-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetScheduledTask(ctx, "sched-1"); got != nil {
+		t.Fatalf("schedule not deleted: %#v", got)
+	}
+}

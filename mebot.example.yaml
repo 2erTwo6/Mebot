@@ -95,6 +95,7 @@ agent:
   outbox: ./data/outbox
   outbox_mount: /outbox
   # 同时是后台 worker 的并发槽位：满了 dispatch 会直接报忙。
+  # 定时任务到点派活也占用这里的槽位；槽位满时最多重试 1 小时。
   max_parallel_tasks: 5
   # 0 表示不限制工具循环轮数（只受 task_timeout 等时间约束）
   frontdesk_steps: 0

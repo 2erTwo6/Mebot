@@ -7,7 +7,8 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 只做 QQ；不做 WebUI、插件市场、多平台、TTS/RAG/MCP。
 - 群聊和私聊都只有一个会话、一条历史；不再有"对话"这一层。
 - 图片后台 VLM 转述 + pHash/dHash 去重；未完成转述时按多模态原图或文本占位符回退。
-- 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务和交付；worker 在独立上下文执行并可在需要时反问。
+- 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务、定时任务和交付；worker 在独立上下文执行并可在需要时反问。
+- 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
 
 ---
 
@@ -155,19 +156,36 @@ go build -o bin/mebot ./cmd/mebot
 /clear            清空私聊历史
 /cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
+/schedules        查看定时任务
 /status           运行状态
 /help             帮助
 ```
 
 私聊由两个角色组成：
 
-1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、传话和交付。
+1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。
 2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。工具只有三个：
    - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
 
 任务状态只有三种：`running`（运行中）、`finished`（结束，成功或失败）、`revoked`（已撤回）。
+
+#### 定时任务
+
+`schedule_task` 一个工具覆盖增删改查，`action` 取 `add` / `list` / `update` / `delete`：
+
+- 重复规则：
+  - `repeat: "once"` + `at: "2026-12-01 05:00"`：只执行一次；
+  - `repeat: "daily"` + `time: "05:00"`：每天凌晨 5 点；
+  - `repeat: "weekly"` + `time: "05:00"` + `weekdays: ["mon","wed"]`：每周一、三；
+  - `repeat: "interval"` + `every: "3h"`：按固定间隔。
+- 汇报偏移：`report_after: "3h"` 表示按**计划执行时间**起算，5:00 的任务在 8:00 汇报。如果任务在 8:00 前完成，报告会压到 8:00 再由前台整理后发出；如果任务超过 8:00 才完成，则完成后立即汇报。省略 `report_after` 表示任务完成即汇报。
+- 调度循环每 15 秒检查一次到期任务，到点直接拉起一个普通后台 worker；定时任务和手动 `dispatch` 共用 5 个 worker 槽位。槽位满时最多重试 1 小时，仍然失败会跳过本次并通知前台。
+- 停机期间错过的规则，重启后只补跑一次，然后按原计划计算下一次；不会把多天漏掉的次数全部补跑。
+- `/clear` 只清聊天历史，不删除定时任务；删除定时任务不会撤回正在运行的那次任务。
+- 修改规则后，下一次执行时间会以当前时间为基准重新计算；暂停的任务 (`enabled: false`) 不执行，重新启用时也会重算下一次。
+- 运行中的定时任务回报时间在派发时就已固定，之后修改 `report_after` 只影响后续执行。
 
 几个行为约定：
 
@@ -194,11 +212,11 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
                               │
           ┌───────────────────┼────────────────────┐
           ▼                   ▼                    ▼
-   群 chat worker       私聊 session worker     图片 worker
-   （每群串行）         （每会话串行）          （下载→哈希→去重→VLM）
-          │                   │
-          ▼                   ▼
-   group LLM           frontdesk LLM
+   群 chat worker       私聊 session worker     图片 worker       定时调度循环
+   （每群串行）         （每会话串行）          （下载→哈希→去重→VLM）  （每 15s）
+          │                   │                                       │
+          ▼                   ▼                                       ▼
+   group LLM           frontdesk LLM ── schedule_task ──▶ scheduled_tasks
           │                   ├─ dispatch ─▶ worker 池（bash/read_image/ask）
           │                   ├─ send_file ─▶ outbox ─▶ SnowLuma
           │                   └─ 通知/提问 ◀──────────┘
@@ -220,12 +238,13 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `internal/llm` | OpenAI-compatible 客户端、tool calling |
 | `internal/prompt` | 群/私聊上下文、图片回退、token 预算 |
 | `internal/reply` | 群触发、每群串行 worker |
-| `internal/agent` | frontdesk / worker / 任务 / 工具 |
+| `internal/schedule` | 重复规则、下次执行时间、汇报偏移 |
+| `internal/agent` | frontdesk / worker / 任务 / 定时调度 / 工具 |
 | `internal/app` | 组装、事件循环、命令、主动触发 |
 
 ### 数据
 
-- `data/mebot.db`：SQLite（WAL）。
+- `data/mebot.db`：SQLite（WAL），包含会话、消息、任务、定时任务与 agent transcript。
 - `data/media/images/<年>/<月>/`：原图与 1568px 视觉副本。
 - `data/workspace/<task_id>/`：worker 工作区。
 - `data/outbox/`：交付文件的共享目录（挂载到 SnowLuma 容器的 `/outbox`）。
@@ -294,6 +313,7 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - `internal/reply`：触发、prompt、发送、回复入库。
 - `internal/agent`：frontdesk 派活 → worker → 通知/交付，以及满槽报忙。
 - `internal/app`：真实 WS → 群消息入库 → @ 触发 → 发送的端到端流程。
+- `internal/schedule`：每天/每周/间隔/一次规则、下次执行时间与汇报偏移。
 
 ---
 
@@ -305,6 +325,8 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
 - 私聊仅 owner；群白名单默认拒绝。
 - 配置修改后需要重启，不支持热加载。
+- 定时任务依赖进程常驻；停机期间错过的规则只在重启后补跑一次，不保证按原时刻执行。汇报偏移是“计划执行时间 + 偏移”，不是“任务完成时间 + 偏移”。
+- 定时任务不排队：5 个 worker 槽位全部被手动任务占满时，到期任务会重试最多 1 小时，仍失败则跳过本次并通知前台。
 - 不做多账号、多平台、Dashboard、插件运行时。
 
 ## 许可

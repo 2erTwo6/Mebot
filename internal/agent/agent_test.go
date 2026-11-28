@@ -287,11 +287,17 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 
 func TestFrontdeskToolsDoNotExposeShellOrFileReads(t *testing.T) {
 	m := &Manager{}
+	hasSchedule := false
 	for _, tool := range m.frontdeskTools(nil) {
 		switch tool.Function.Name {
 		case "bash", "ls", "tree", "cat":
 			t.Fatalf("frontdesk must not expose %s", tool.Function.Name)
+		case "schedule_task":
+			hasSchedule = true
 		}
+	}
+	if !hasSchedule {
+		t.Fatal("frontdesk must expose schedule_task")
 	}
 }
 

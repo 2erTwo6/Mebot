@@ -686,13 +686,15 @@ func (s *Store) ListImagesByIDs(ctx context.Context, ids []string) (map[string]m
 // ---------------------------------------------------------------------------
 
 const taskColumns = `id, session_id, title, instructions, status, result, error, artifacts,
+	schedule_id, scheduled_for, report_at, reported_at,
 	created_at, started_at, finished_at`
 
 func scanTask(row interface{ Scan(...any) error }) (*model.Task, error) {
 	var v model.Task
 	var artifacts string
 	err := row.Scan(&v.ID, &v.SessionID, &v.Title, &v.Instructions, &v.Status,
-		&v.Result, &v.Error, &artifacts, &v.CreatedAt, &v.StartedAt, &v.FinishedAt)
+		&v.Result, &v.Error, &artifacts, &v.ScheduleID, &v.ScheduledFor, &v.ReportAt, &v.ReportedAt,
+		&v.CreatedAt, &v.StartedAt, &v.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -721,9 +723,12 @@ func (s *Store) CreateTask(ctx context.Context, t *model.Task) error {
 		t.Artifacts = []string{}
 	}
 	artifacts, _ := json.Marshal(t.Artifacts)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(id, session_id, title, instructions, status, artifacts, created_at, started_at)
-		VALUES(?,?,?,?,?,?,?,?)`,
-		t.ID, t.SessionID, t.Title, t.Instructions, t.Status, string(artifacts), t.CreatedAt, t.StartedAt)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(
+			id, session_id, title, instructions, status, artifacts,
+			schedule_id, scheduled_for, report_at, created_at, started_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.SessionID, t.Title, t.Instructions, t.Status, string(artifacts),
+		t.ScheduleID, t.ScheduledFor, t.ReportAt, t.CreatedAt, t.StartedAt)
 	return err
 }
 
@@ -740,6 +745,42 @@ func (s *Store) FinishTask(ctx context.Context, id, status, result, errText stri
 func (s *Store) GetTask(ctx context.Context, id string) (*model.Task, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, id)
 	return scanTask(row)
+}
+
+// MarkTaskReported records that the frontdesk was handed the task's final
+// notice. Scheduled tasks use it to make delayed delivery retryable.
+func (s *Store) MarkTaskReported(ctx context.Context, id string, at int64) error {
+	if at == 0 {
+		at = NowMS()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET reported_at = ? WHERE id = ?`, at, id)
+	return err
+}
+
+// ListDueTaskReports returns finished scheduled tasks whose final notice has
+// not reached the frontdesk yet. ReportAt=0 means "report immediately".
+func (s *Store) ListDueTaskReports(ctx context.Context, now int64, limit int) ([]model.Task, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks
+		WHERE schedule_id <> '' AND reported_at = 0 AND status <> 'running'
+		  AND (report_at = 0 OR report_at <= ?)
+		ORDER BY CASE WHEN report_at = 0 THEN finished_at ELSE report_at END, rowid
+		LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
 }
 
 // ListTasks returns running tasks first, then the newest finished/revoked ones.
@@ -779,6 +820,146 @@ func (s *Store) MarkRunningTasksInterrupted(ctx context.Context) (int64, error) 
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tasks
+// ---------------------------------------------------------------------------
+
+const scheduledTaskColumns = `id, session_id, title, instructions, kind, time_of_day,
+	weekdays, once_at, interval_seconds, report_delay_seconds, enabled,
+	next_run_at, last_run_at, last_task_id, last_error, created_at, updated_at`
+
+func scanScheduledTask(row interface{ Scan(...any) error }) (*model.ScheduledTask, error) {
+	var (
+		v        model.ScheduledTask
+		weekdays string
+	)
+	err := row.Scan(&v.ID, &v.SessionID, &v.Title, &v.Instructions, &v.Kind, &v.TimeOfDay,
+		&weekdays, &v.OnceAt, &v.IntervalSeconds, &v.ReportDelaySeconds, &v.Enabled,
+		&v.NextRunAt, &v.LastRunAt, &v.LastTaskID, &v.LastError, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if weekdays != "" {
+		_ = json.Unmarshal([]byte(weekdays), &v.Weekdays)
+	}
+	return &v, nil
+}
+
+func (s *Store) CreateScheduledTask(ctx context.Context, t *model.ScheduledTask) error {
+	now := NowMS()
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = now
+	}
+	if t.Weekdays == nil {
+		t.Weekdays = []int{}
+	}
+	weekdays, _ := json.Marshal(t.Weekdays)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO scheduled_tasks(
+			id, session_id, title, instructions, kind, time_of_day, weekdays,
+			once_at, interval_seconds, report_delay_seconds, enabled,
+			next_run_at, last_run_at, last_task_id, last_error, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.SessionID, t.Title, t.Instructions, t.Kind, t.TimeOfDay, string(weekdays),
+		t.OnceAt, t.IntervalSeconds, t.ReportDelaySeconds, t.Enabled,
+		t.NextRunAt, t.LastRunAt, t.LastTaskID, t.LastError, t.CreatedAt, t.UpdatedAt)
+	return err
+}
+
+func (s *Store) UpdateScheduledTask(ctx context.Context, t *model.ScheduledTask) error {
+	if t.Weekdays == nil {
+		t.Weekdays = []int{}
+	}
+	weekdays, _ := json.Marshal(t.Weekdays)
+	t.UpdatedAt = NowMS()
+	_, err := s.db.ExecContext(ctx, `UPDATE scheduled_tasks SET
+			title = ?, instructions = ?, kind = ?, time_of_day = ?, weekdays = ?,
+			once_at = ?, interval_seconds = ?, report_delay_seconds = ?, enabled = ?,
+			next_run_at = ?, last_run_at = ?, last_task_id = ?, last_error = ?, updated_at = ?
+		WHERE id = ?`,
+		t.Title, t.Instructions, t.Kind, t.TimeOfDay, string(weekdays),
+		t.OnceAt, t.IntervalSeconds, t.ReportDelaySeconds, t.Enabled,
+		t.NextRunAt, t.LastRunAt, t.LastTaskID, t.LastError, t.UpdatedAt, t.ID)
+	return err
+}
+
+func (s *Store) DeleteScheduledTask(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scheduled_tasks WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) GetScheduledTask(ctx context.Context, id string) (*model.ScheduledTask, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+scheduledTaskColumns+` FROM scheduled_tasks WHERE id = ?`, id)
+	return scanScheduledTask(row)
+}
+
+func (s *Store) ListScheduledTasks(ctx context.Context, sessionID string, limit int) ([]model.ScheduledTask, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+scheduledTaskColumns+` FROM scheduled_tasks
+		WHERE session_id = ?
+		ORDER BY enabled DESC, next_run_at ASC, created_at DESC LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ScheduledTask
+	for rows.Next() {
+		t, err := scanScheduledTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// ListDueScheduledTasks returns enabled rules whose next run has arrived.
+func (s *Store) ListDueScheduledTasks(ctx context.Context, now int64, limit int) ([]model.ScheduledTask, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+scheduledTaskColumns+` FROM scheduled_tasks
+		WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= ?
+		ORDER BY next_run_at ASC, rowid ASC LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ScheduledTask
+	for rows.Next() {
+		t, err := scanScheduledTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// AdvanceScheduledTask records a run and moves the rule to its next occurrence.
+// Once-only rules are disabled by passing enabled=false and nextRunAt=0.
+func (s *Store) AdvanceScheduledTask(ctx context.Context, id string, nextRunAt, lastRunAt int64, taskID string, enabled bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE scheduled_tasks SET
+			next_run_at = ?, last_run_at = ?, last_task_id = ?, enabled = ?, last_error = '', updated_at = ?
+		WHERE id = ?`, nextRunAt, lastRunAt, taskID, enabled, NowMS(), id)
+	return err
+}
+
+// SetScheduledTaskError records why a due rule could not start; the next run
+// timestamp is left untouched so the scheduler can retry.
+func (s *Store) SetScheduledTaskError(ctx context.Context, id, message string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE scheduled_tasks SET last_error = ?, updated_at = ? WHERE id = ?`,
+		message, NowMS(), id)
+	return err
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/prompt"
 	"github.com/2erTwo6/mebot/internal/store"
+	"github.com/2erTwo6/mebot/internal/timeutil"
 )
 
 // Sender is the private-message surface: text and file uploads.
@@ -67,6 +68,9 @@ type Manager struct {
 	restores  map[string]*taskRun
 	asks      map[string]*pendingAsk
 	closed    bool
+
+	schedMu   sync.Mutex
+	schedFail map[string]*scheduleFailure
 }
 
 // New creates the private agent manager.
@@ -85,14 +89,17 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 		runs:      make(map[string]*taskRun),
 		restores:  make(map[string]*taskRun),
 		asks:      make(map[string]*pendingAsk),
+		schedFail: make(map[string]*scheduleFailure),
 	}
 }
 
-// Start prepares the manager context.
+// Start prepares the manager context and starts the scheduled-task loop.
 func (m *Manager) Start(parent context.Context) {
 	m.ctx, m.cancel = context.WithCancel(parent)
 	_ = os.MkdirAll(m.cfg.Agent.Workspace, 0o755)
 	_ = os.MkdirAll(m.cfg.Agent.Outbox, 0o755)
+	m.wg.Add(1)
+	go m.scheduleLoop()
 }
 
 // Close cancels every running task and waits for goroutines.
@@ -136,6 +143,16 @@ func (m *Manager) SubmitControl(sessionID string, fn func(context.Context) error
 // slots are busy it fails instead of queueing: task states stay exactly
 // running / finished / revoked.
 func (m *Manager) Dispatch(ctx context.Context, session *model.Session, title, instructions string) (*model.Task, error) {
+	return m.dispatch(ctx, session, title, instructions, dispatchOptions{})
+}
+
+type dispatchOptions struct {
+	scheduleID   string
+	scheduledFor int64
+	reportAt     int64
+}
+
+func (m *Manager) dispatch(ctx context.Context, session *model.Session, title, instructions string, opts dispatchOptions) (*model.Task, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = "未命名任务"
@@ -160,6 +177,9 @@ func (m *Manager) Dispatch(ctx context.Context, session *model.Session, title, i
 		Title:        title,
 		Instructions: instructions,
 		Status:       model.TaskRunning,
+		ScheduleID:   opts.scheduleID,
+		ScheduledFor: opts.scheduledFor,
+		ReportAt:     opts.reportAt,
 		CreatedAt:    store.NowMS(),
 		StartedAt:    store.NowMS(),
 	}
@@ -257,7 +277,43 @@ func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText str
 	if err := m.store.FinishTask(ctx, tr.task.ID, status, text, errText, artifacts); err != nil {
 		m.log.Error("finish task", "task", tr.task.ID, "err", err)
 	}
-	m.notify(tr.sessionID, taskNotice(tr.task, status, text, errText, artifacts))
+	tr.task.FinishedAt = store.NowMS()
+	m.deliverTaskNotice(tr, taskNotice(tr.task, status, text, errText, artifacts))
+}
+
+// deliverTaskNotice hands a finished task to the frontdesk. Scheduled tasks
+// with a report offset are held until that time; the scheduler loop delivers
+// them later from the persisted task row, so a restart cannot lose the report.
+func (m *Manager) deliverTaskNotice(tr *taskRun, text string) {
+	if tr == nil || tr.task == nil {
+		return
+	}
+	// Serialize with the scheduler so a report that becomes due at the same
+	// moment as task completion is delivered exactly once.
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	now := store.NowMS()
+	tr.task.FinishedAt = now
+	if tr.task.ReportAt > now {
+		m.log.Info("scheduled task report delayed", "task", tr.task.ID,
+			"schedule", tr.task.ScheduleID, "report_at", tr.task.ReportAt)
+		return
+	}
+	if tr.task.ScheduleID != "" && tr.task.ReportedAt == 0 {
+		if fresh, err := m.store.GetTask(context.Background(), tr.task.ID); err == nil && fresh != nil && fresh.ReportedAt != 0 {
+			return
+		}
+	}
+	if !m.notify(tr.sessionID, text) {
+		return
+	}
+	if tr.task.ScheduleID != "" {
+		if err := m.store.MarkTaskReported(context.Background(), tr.task.ID, now); err != nil {
+			m.log.Error("mark task reported", "task", tr.task.ID, "err", err)
+		} else {
+			tr.task.ReportedAt = now
+		}
+	}
 }
 
 // RevokeTask asks a running task to stop and restore its changes, or starts a
@@ -345,7 +401,8 @@ func (m *Manager) restoreFinished(tr *taskRun, messages []llm.Message) {
 	_ = m.store.FinishAgentRun(context.Background(), runID, model.TaskRevoked, string(body), errText, usage.PromptTokens, usage.CompletionTokens)
 	artifacts := collectArtifacts(tr.workspace, 100)
 	_ = m.store.FinishTask(context.Background(), tr.task.ID, model.TaskRevoked, text, errText, artifacts)
-	m.notify(tr.sessionID, taskNotice(tr.task, model.TaskRevoked, text, errText, artifacts))
+	tr.task.FinishedAt = store.NowMS()
+	m.deliverTaskNotice(tr, taskNotice(tr.task, model.TaskRevoked, text, errText, artifacts))
 }
 
 func (m *Manager) finishRun(tr *taskRun) {
@@ -468,17 +525,19 @@ func (m *Manager) enqueue(w *sessionWorker, t turn) bool {
 	}
 }
 
-func (m *Manager) notify(sessionID, text string) {
+func (m *Manager) notify(sessionID, text string) bool {
 	if strings.TrimSpace(text) == "" {
-		return
+		return false
 	}
 	w := m.ensureWorker(sessionID)
 	if w == nil {
-		return
+		return false
 	}
 	if !m.enqueue(w, turn{kind: turnNotice, text: text}) {
 		m.log.Warn("task notice dropped", "session", sessionID)
+		return false
 	}
+	return true
 }
 
 type sessionWorker struct {
@@ -1046,11 +1105,26 @@ func (pa *pendingAsk) deliver(answer string) {
 
 func taskNotice(t *model.Task, status, text, errText string, artifacts []string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[任务%s] #%s《%s》\n", statusWord(status), shortID(t.ID), t.Title)
-	if status == model.TaskRevoked {
-		b.WriteString("撤回恢复结果：\n")
+	if t.ScheduleID != "" {
+		fmt.Fprintf(&b, "[定时任务] #%s《%s》\n", shortID(t.ID), t.Title)
+		if t.ScheduledFor > 0 {
+			fmt.Fprintf(&b, "计划执行：%s\n", timeutil.FormatMS(t.ScheduledFor))
+		}
+		if t.FinishedAt > 0 {
+			fmt.Fprintf(&b, "完成时间：%s\n", timeutil.FormatMS(t.FinishedAt))
+		}
+		if status == model.TaskRevoked {
+			b.WriteString("结果：已撤回\n")
+		} else {
+			b.WriteString("最终报告：\n")
+		}
 	} else {
-		b.WriteString("最终报告：\n")
+		fmt.Fprintf(&b, "[任务%s] #%s《%s》\n", statusWord(status), shortID(t.ID), t.Title)
+		if status == model.TaskRevoked {
+			b.WriteString("撤回恢复结果：\n")
+		} else {
+			b.WriteString("最终报告：\n")
+		}
 	}
 	if strings.TrimSpace(text) != "" {
 		b.WriteString(truncate(text, 6000) + "\n")

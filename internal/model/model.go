@@ -203,9 +203,38 @@ type Task struct {
 	Result       string
 	Error        string
 	Artifacts    []string
+	// Scheduled tasks remember the schedule that fired them and when their
+	// report is due. ReportAt is an absolute timestamp measured from the
+	// planned start; zero means "report as soon as the worker finishes".
+	ScheduleID   string
+	ScheduledFor int64
+	ReportAt     int64
+	ReportedAt   int64
 	CreatedAt    int64
 	StartedAt    int64
 	FinishedAt   int64
+}
+
+// ScheduledTask is a recurring rule owned by one private session. When NextRunAt
+// is due the manager dispatches a normal worker task and advances the rule.
+type ScheduledTask struct {
+	ID                 string
+	SessionID          string
+	Title              string
+	Instructions       string
+	Kind               string // once / daily / weekly / interval
+	TimeOfDay          string // "HH:MM" for daily and weekly
+	Weekdays           []int  // 1=Monday ... 7=Sunday, for weekly
+	OnceAt             int64  // Unix ms, for once
+	IntervalSeconds    int64  // for interval
+	ReportDelaySeconds int64  // report this long after the planned start
+	Enabled            bool
+	NextRunAt          int64
+	LastRunAt          int64
+	LastTaskID         string
+	LastError          string
+	CreatedAt          int64
+	UpdatedAt          int64
 }
 
 // BashCall is one bash invocation recorded for a running task, used to give

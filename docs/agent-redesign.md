@@ -15,7 +15,8 @@ bash / read_image / ask 三个工具。
 
 - `sessions`：一个群或一个私聊 owner，一条历史。
 - `messages`：直接归属 `session_id`，不再有 `conversation_id`。
-- `tasks`：`session_id`、标题、任务提示词、状态、结果、错误、产物、时间。
+- `tasks`：`session_id`、标题、任务提示词、状态、结果、错误、产物、时间；定时任务派生的任务还带 `schedule_id`、计划执行时间、汇报时间和已汇报时间。
+- `scheduled_tasks`：归属于私聊会话的重复规则（once/daily/weekly/interval）、下一次执行时间、汇报偏移、启用状态和上次运行信息。
 - `agent_runs`：每次 worker/restore 的完整 transcript，用于审计和"撤回已完成任务"时恢复上下文。
 
 旧库由 `002_session_only.sql` 直接清空重建；私人自用，不做迁移。
@@ -40,6 +41,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 | `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
 | `interject` | 给运行中的任务传话；`cancel: true` 时走撤回恢复流程并把任务标为 `revoked` |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
+| `schedule_task` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
 
 ## 后台工具
 
@@ -63,6 +65,15 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 ### API 请求体
 
 请求只带 `model`、`messages` 和 `tools`，不发送 `max_tokens`、`temperature`、`top_p`、`tool_choice` 等任何采样或上限参数；token 上限完全由服务端模型决定。
+
+### 定时任务
+
+1. 前台调 `schedule_task(action=add, repeat, time/at/every, report_after)` 创建规则。
+2. 调度循环每 15 秒查询 `scheduled_tasks.next_run_at`；到期后按普通 `dispatch` 拉起 worker，并在任务上记录 `schedule_id`、`scheduled_for`、`report_at`。
+3. worker 完成后，如果 `report_at` 还没到，结果只落库、不通知前台；到点后调度循环把 `[定时任务]` 通知送入前台队列。若任务超过 `report_at` 才完成，则完成时立即通知。
+4. 通知成功入队后才写 `reported_at`；重启或前台队列满时会在下一轮重试。
+5. 重复规则的下一次执行时间以“计划时间”为锚点推进，避免调度 tick 延迟造成漂移；停机期间错过的规则只补跑一次。
+6. 槽位满时到期任务最多重试 1 小时，仍失败则跳过本次并给前台发失败通知。
 
 ### 失败处理
 
@@ -135,4 +146,6 @@ agent:
 - 任务、恢复、前台轮次都没有总时长上限；只有前台单次 LLM 请求 300 秒、后台不设限，后台 bash 和 ask 仍有时间限制。
 - 撤回不保证还原工作区外的副作用（装包、网络请求、家目录改动），只靠模型尽力恢复。
 - 前台没有 shell/bash，也没有 `ls` / `tree` / `cat` 等文件读取工具；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
-- 没有排队；忙时用户会收到"后台任务已满"。
+- 没有排队；忙时用户会收到"后台任务已满"。定时任务同样不排队，只做限时重试。
+- 定时任务的汇报偏移从计划执行时间起算；如果希望“完成后 N 小时再汇报”，需要另行实现。
+- 调度器与 Mebot 同进程，停机期间不会执行；重启后每个到期规则最多补跑一次。
