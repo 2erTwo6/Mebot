@@ -167,6 +167,7 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 			return
 		}
 	}
+	a.downloadIncomingFiles(ctx, p)
 	msg, inserted, err := a.ingestMessage(ctx, p, session)
 	if err != nil {
 		a.log.Error("ingest private message", "err", err)

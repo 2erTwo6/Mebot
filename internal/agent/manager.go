@@ -90,6 +90,8 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 // Start prepares the manager context.
 func (m *Manager) Start(parent context.Context) {
 	m.ctx, m.cancel = context.WithCancel(parent)
+	_ = os.MkdirAll(m.cfg.Agent.Workspace, 0o755)
+	_ = os.MkdirAll(m.cfg.Agent.Outbox, 0o755)
 }
 
 // Close cancels every running task and waits for goroutines.
@@ -451,6 +453,10 @@ func (w *sessionWorker) handleUser(t turn) {
 	system := m.frontdeskSystem(w.sessionID)
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision, m.cfg.Groups.Context.MaxTokens)
 	text, err := m.runFrontdesk(ctx, session, messages)
+	if err == nil && strings.TrimSpace(text) == "" {
+		m.log.Warn("empty frontdesk reply; sending fallback", "session", w.sessionID)
+		text = "我在，但这次没生成回复。你再说一次？"
+	}
 	if err != nil {
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "err", err)
 		_, _ = m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text("处理失败：" + shortErr(err))})

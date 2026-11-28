@@ -86,6 +86,8 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 				}
 			case model.PartReply:
 				text.WriteString(quoteText(p.MessageID, opts.Quotes))
+			case model.PartFile:
+				text.WriteString(fileText(p))
 			case model.PartImage:
 				caption, imageURL, ok := resolveImage(p.ImageID, opts, &imagesUsed)
 				if caption != "" {
@@ -334,6 +336,20 @@ func EstimateText(s string) int {
 	return cjk + (other+3)/4
 }
 
+func fileText(p model.Part) string {
+	name := strings.TrimSpace(p.FileName)
+	if name == "" {
+		name = "文件"
+	}
+	if p.FilePath != "" {
+		return "[文件: " + name + "，本地路径: " + p.FilePath + "]"
+	}
+	if p.Text != "" {
+		return p.Text
+	}
+	return "[文件: " + name + "]"
+}
+
 func truncateRunes(s string, n int) string {
 	if n <= 0 || utf8.RuneCountInString(s) <= n {
 		return s
@@ -392,6 +408,8 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 				}
 			case model.PartReply:
 				text.WriteString("[引用]")
+			case model.PartFile:
+				text.WriteString(fileText(p))
 			default:
 				if p.Text != "" {
 					text.WriteString(p.Text)

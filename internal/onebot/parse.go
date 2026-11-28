@@ -23,8 +23,18 @@ type Parsed struct {
 	TimeMS     int64
 	Parts      []model.Part
 	Images     []model.ImageRef
+	Files      []FileRef
 	Text       string
 	IsSelfEcho bool
+}
+
+// FileRef points at an incoming file segment that should be downloaded
+// before the message is handed to the agents.
+type FileRef struct {
+	PartIndex int
+	Name      string
+	URL       string
+	Size      int64
 }
 
 // Parse normalizes a message event. Meta/notice/request events are rejected.
@@ -114,11 +124,23 @@ func Parse(ev *Event) (*Parsed, error) {
 			if name == "" {
 				name = strings.TrimSpace(dataString(seg.Data, "file"))
 			}
-			text := "[文件]"
-			if name != "" {
-				text = "[文件: " + name + "]"
+			if name == "" {
+				name = "file"
 			}
-			p.Parts = append(p.Parts, model.Part{Type: model.PartFile, Text: text})
+			size := dataInt64(seg.Data, "file_size")
+			if size == 0 {
+				size = dataInt64(seg.Data, "size")
+			}
+			idx := len(p.Parts)
+			p.Parts = append(p.Parts, model.Part{
+				Type: model.PartFile, Text: "[文件: " + name + "]", FileName: name, FileSize: size,
+			})
+			p.Files = append(p.Files, FileRef{
+				PartIndex: idx,
+				Name:      name,
+				URL:       strings.TrimSpace(dataString(seg.Data, "url")),
+				Size:      size,
+			})
 		case "forward":
 			p.Parts = append(p.Parts, model.Part{Type: model.PartForward, Text: "[合并转发]"})
 		case "json":

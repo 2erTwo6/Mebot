@@ -21,6 +21,7 @@ func (m *Manager) frontdeskSystem(sessionID string) string {
 - 需要改动文件、长时间执行、安装依赖或做实际工作，必须用 dispatch 交给后台 worker，不要自己假装完成。
 - 后台任务异步执行；任务结束、任务提问、撤回完成都会以「[系统通知]」的形式发给你。
 - 交付产品用 send_file（会把文件复制到共享目录并上传给用户）。
+- 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；直接 cat 或把路径写进任务提示词，不要猜路径。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
 - 用户明确要求取消或还原某个任务时用 revoke；撤回会等当前命令结束后让 worker 恢复原状，完成后再通知你。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
@@ -91,6 +92,9 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			ToolCalls: resp.ToolCalls,
 		})
 		if len(resp.ToolCalls) == 0 {
+			if strings.TrimSpace(resp.Content) == "" {
+				m.log.Warn("frontdesk returned empty content", "finish_reason", resp.FinishReason)
+			}
 			return resp.Content, nil
 		}
 		for _, call := range resp.ToolCalls {
@@ -101,6 +105,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 			messages = append(messages, llm.ToolResult(call.ID, truncate(result, 8000)))
 		}
 	}
+	m.log.Warn("frontdesk exhausted tool steps with empty text", "steps", 10)
 	return lastText, nil
 }
 

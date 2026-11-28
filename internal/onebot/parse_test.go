@@ -67,3 +67,32 @@ func TestParseRejectsCQStringMessage(t *testing.T) {
 		t.Fatal("expected array message requirement to reject a string")
 	}
 }
+
+func TestParsePrivateFile(t *testing.T) {
+	raw := []byte(`{
+		"time": 1700000000, "self_id": 999, "post_type": "message",
+		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 7,
+		"sender": {"user_id": 42, "nickname": "owner"},
+		"message": [{"type": "file", "data": {"name": "README.md", "file": "README.md", "url": "https://example.com/a?x=1&y=2", "file_size": 15269}}]
+	}`)
+	var ev Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatal(err)
+	}
+	ev.Raw = raw
+	p, err := Parse(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Files) != 1 {
+		t.Fatalf("files = %#v", p.Files)
+	}
+	f := p.Files[0]
+	if f.Name != "README.md" || f.Size != 15269 || f.URL != "https://example.com/a?x=1&y=2" {
+		t.Fatalf("file ref = %#v", f)
+	}
+	part := p.Parts[f.PartIndex]
+	if part.Type != model.PartFile || part.FileName != "README.md" || part.FileSize != 15269 {
+		t.Fatalf("part = %#v", part)
+	}
+}

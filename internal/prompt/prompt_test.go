@@ -89,3 +89,21 @@ func TestBuildGroupPersona(t *testing.T) {
 		t.Fatal("empty persona must not add a section")
 	}
 }
+
+func TestBuildPrivateRendersFilePath(t *testing.T) {
+	msgs := []model.Message{{
+		Role: "user",
+		Parts: []model.Part{{
+			Type: model.PartFile, Text: "[文件: a.txt]", FileName: "a.txt",
+			FilePath: "/data/files/x/a.txt", FileSize: 3,
+		}},
+	}}
+	out := BuildPrivate("sys", msgs, nil, false, 0)
+	if len(out) < 2 {
+		t.Fatalf("messages = %#v", out)
+	}
+	text, _ := out[1].Content.(string)
+	if !strings.Contains(text, "/data/files/x/a.txt") || !strings.Contains(text, "a.txt") {
+		t.Fatalf("file path not rendered: %q", text)
+	}
+}

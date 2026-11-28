@@ -50,6 +50,11 @@ type Part struct {
 	Name       string `json:"name,omitempty"`
 	MessageID  int64  `json:"message_id,omitempty"`
 	SenderName string `json:"sender_name,omitempty"`
+	// File parts keep the original name, local path and size of an incoming
+	// QQ file so agents can actually open it.
+	FileName string `json:"file_name,omitempty"`
+	FilePath string `json:"file_path,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 const (
@@ -98,6 +103,14 @@ func (m Message) PlainText() string {
 			}
 		case PartReply:
 			b.WriteString("[引用]")
+		case PartFile:
+			if p.FilePath != "" {
+				b.WriteString("[文件: " + p.FileName + " " + p.FilePath + "]")
+			} else if p.FileName != "" {
+				b.WriteString("[文件: " + p.FileName + "]")
+			} else {
+				b.WriteString("[文件]")
+			}
 		default:
 			if p.Text != "" {
 				b.WriteString(p.Text)
