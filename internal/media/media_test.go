@@ -158,3 +158,164 @@ func TestPipelineCaptionFallbackWhenDisabled(t *testing.T) {
 }
 
 var _ = json.Marshal
+
+func TestPipelineCaptionsGroupImagesOnly(t *testing.T) {
+	groupBuf := &bytes.Buffer{}
+	if err := png.Encode(groupBuf, testImage()); err != nil {
+		t.Fatal(err)
+	}
+	other := image.NewRGBA(image.Rect(0, 0, 96, 96))
+	for y := 0; y < 96; y++ {
+		for x := 0; x < 96; x++ {
+			other.Set(x, y, color.RGBA{R: uint8(x * 2), G: 20, B: uint8(255 - y*2), A: 255})
+		}
+	}
+	privateBuf := &bytes.Buffer{}
+	if err := png.Encode(privateBuf, other); err != nil {
+		t.Fatal(err)
+	}
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/group.png" {
+			_, _ = w.Write(groupBuf.Bytes())
+			return
+		}
+		_, _ = w.Write(privateBuf.Bytes())
+	}))
+	defer imgSrv.Close()
+
+	var vlmCalls atomic.Int32
+	vlmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vlmCalls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"群聊图片转述"},"finish_reason":"stop"}]}`))
+	}))
+	defer vlmSrv.Close()
+
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	group, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	private, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	insert := func(sessionID, id, url string) {
+		msg := &model.Message{SessionID: sessionID, Role: "user",
+			Parts: []model.Part{{Type: model.PartImage, ImageID: id}}}
+		if _, _, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{{ID: id, SourceURL: url}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(group.ID, "gimg", imgSrv.URL+"/group.png")
+	insert(private.ID, "pimg", imgSrv.URL+"/private.png")
+
+	cfg := config.ImageConfig{
+		MaxBytes:        5 << 20,
+		DownloadTimeout: config.Duration(5 * time.Second),
+		Caption: config.CaptionConfig{
+			Enabled: true, Concurrency: 1, Retries: 0, VisionMaxEdge: 64, Prompt: "describe",
+		},
+		Dedup: config.DedupConfig{PHashDistance: 0, DHashDistance: 0, Window: config.Duration(time.Hour), Candidates: 100},
+	}
+	client := llm.New(config.Endpoint{BaseURL: vlmSrv.URL, Model: "vlm", Timeout: config.Duration(5 * time.Second)}, nil)
+	p := New(st, cfg, t.TempDir(), client, nil)
+	p.Start(ctx)
+	defer p.Close()
+	p.EnqueueDownload("gimg")
+	p.EnqueueDownload("pimg")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g, _ := st.GetImage(ctx, "gimg")
+		priv, _ := st.GetImage(ctx, "pimg")
+		if g != nil && priv != nil && g.Status == model.ImageDone && g.Caption == "群聊图片转述" &&
+			priv.Status == model.ImageDone && priv.Caption == "" {
+			if got := vlmCalls.Load(); got != 1 {
+				t.Fatalf("vlm calls = %d, want 1", got)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	g, _ := st.GetImage(ctx, "gimg")
+	priv, _ := st.GetImage(ctx, "pimg")
+	t.Fatalf("timeout: group=%#v private=%#v calls=%d", g, priv, vlmCalls.Load())
+}
+
+func TestGroupDuplicateOfPrivateImageGetsCaption(t *testing.T) {
+	buf := &bytes.Buffer{}
+	if err := png.Encode(buf, testImage()); err != nil {
+		t.Fatal(err)
+	}
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer imgSrv.Close()
+	var vlmCalls atomic.Int32
+	vlmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vlmCalls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"补转述"},"finish_reason":"stop"}]}`))
+	}))
+	defer vlmSrv.Close()
+
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	group, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	private, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	insert := func(sessionID, id string) {
+		msg := &model.Message{SessionID: sessionID, Role: "user",
+			Parts: []model.Part{{Type: model.PartImage, ImageID: id}}}
+		if _, _, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{{ID: id, SourceURL: imgSrv.URL + "/x.png"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(private.ID, "pimg")
+
+	cfg := config.ImageConfig{
+		MaxBytes:        5 << 20,
+		DownloadTimeout: config.Duration(5 * time.Second),
+		Caption: config.CaptionConfig{
+			Enabled: true, Concurrency: 1, Retries: 0, VisionMaxEdge: 64, Prompt: "describe",
+		},
+		Dedup: config.DedupConfig{PHashDistance: 6, DHashDistance: 8, Window: config.Duration(time.Hour), Candidates: 100},
+	}
+	client := llm.New(config.Endpoint{BaseURL: vlmSrv.URL, Model: "vlm", Timeout: config.Duration(5 * time.Second)}, nil)
+	p := New(st, cfg, t.TempDir(), client, nil)
+	p.Start(ctx)
+	defer p.Close()
+	p.EnqueueDownload("pimg")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		priv, _ := st.GetImage(ctx, "pimg")
+		if priv != nil && priv.Status == model.ImageDone && priv.Caption == "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	insert(group.ID, "gimg")
+	p.EnqueueDownload("gimg")
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		priv, _ := st.GetImage(ctx, "pimg")
+		g, _ := st.GetImage(ctx, "gimg")
+		if priv != nil && priv.Caption == "补转述" && g != nil &&
+			g.Status == model.ImageDuplicate && g.CanonicalID == "pimg" {
+			if got := vlmCalls.Load(); got != 1 {
+				t.Fatalf("vlm calls = %d, want 1", got)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	priv, _ := st.GetImage(ctx, "pimg")
+	g, _ := st.GetImage(ctx, "gimg")
+	t.Fatalf("timeout: private=%#v group=%#v calls=%d", priv, g, vlmCalls.Load())
+}

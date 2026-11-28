@@ -421,7 +421,7 @@ func (c *Config) Validate() error {
 	}
 	if c.Image.Caption.Enabled {
 		if c.LLM.VLM.BaseURL == "" || c.LLM.VLM.Model == "" {
-			return fmt.Errorf("llm.vlm.base_url and llm.vlm.model are required when image.caption.enabled is true")
+			return fmt.Errorf("llm.vlm.base_url and llm.vlm.model are required when group image captioning (image.caption.enabled) is true")
 		}
 	}
 	if c.Groups.Reply.Cooldown < 0 {

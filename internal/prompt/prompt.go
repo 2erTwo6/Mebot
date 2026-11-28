@@ -429,37 +429,29 @@ func resolvePrivateImage(id string, images map[string]model.ImageAsset, supports
 			a = c
 		}
 	}
-	caption := strings.TrimSpace(a.Caption)
-	if !supportsVision {
-		switch {
-		case caption != "":
-			return "[图片: " + caption + "]", ""
-		case a.Status == model.ImageDone:
-			return "[图片]", ""
-		case a.Status == model.ImageFailed:
-			return "[图片: 转述失败]", ""
-		default:
-			return "[图片: 转述处理中]", ""
+	// Private chat never uses VLM captions. A vision model gets the original
+	// image; other models get a neutral placeholder.
+	if supportsVision {
+		path := a.VisionPath
+		if path == "" {
+			path = a.LocalPath
 		}
-	}
-	path := a.VisionPath
-	if path == "" {
-		path = a.LocalPath
-	}
-	if path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil && len(data) > 0 {
-			mime := visionMIME(a, path)
-			if caption != "" {
-				return "（图片描述：" + caption + "）", "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+		if path != "" {
+			data, err := os.ReadFile(path)
+			if err == nil && len(data) > 0 {
+				mime := visionMIME(a, path)
+				return "", "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 			}
-			return "", "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 		}
 	}
-	if caption != "" {
-		return "[图片: " + caption + "]", ""
+	switch a.Status {
+	case model.ImagePendingDownload, model.ImageDownloading:
+		return "[图片: 加载中]", ""
+	case model.ImageFailed:
+		return "[图片: 加载失败]", ""
+	default:
+		return "[图片]", ""
 	}
-	return "[图片: 加载中]", ""
 }
 
 func visionMIME(a model.ImageAsset, path string) string {

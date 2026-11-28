@@ -536,6 +536,32 @@ func (s *Store) GetImageBySHA(ctx context.Context, sha string) (*model.ImageAsse
 	return scanImage(row)
 }
 
+// ImageSourceKind returns the chat kind of the message that first uploaded an
+// image. It is used to keep VLM captioning group-only.
+func (s *Store) ImageSourceKind(ctx context.Context, id string) (model.ChatKind, error) {
+	var kind string
+	err := s.db.QueryRowContext(ctx, `SELECT s.kind FROM image_assets a
+		JOIN messages m ON m.id = a.source_message_id
+		JOIN sessions s ON s.id = m.session_id
+		WHERE a.id = ?`, id).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return model.ChatKind(kind), nil
+}
+
+// QueueImageCaption makes an already-downloaded, uncaptioned canonical image
+// eligible for a group caption. This happens when a group image duplicates an
+// image first seen in private chat.
+func (s *Store) QueueImageCaption(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'pending_caption', attempts = 0, last_error = '', updated_at = ?
+		WHERE id = ? AND status = 'done' AND caption = ''`, NowMS(), id)
+	return err
+}
+
 // ClaimImageDownload atomically moves a pending image to downloading.
 func (s *Store) ClaimImageDownload(ctx context.Context, id string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'downloading', updated_at = ? WHERE id = ? AND status = 'pending_download'`, NowMS(), id)

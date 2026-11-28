@@ -125,6 +125,17 @@ func (p *Pipeline) requeuePending() {
 			p.log.Error("list pending captions", "err", err)
 		} else {
 			for _, id := range ids {
+				// Private images never wait for captions. Clear old pending
+				// state left by an earlier build instead of calling the VLM.
+				kind, err := p.store.ImageSourceKind(ctx, id)
+				if err != nil {
+					p.log.Error("resolve pending caption source", "id", id, "err", err)
+					continue
+				}
+				if kind != model.ChatGroup {
+					_ = p.store.SetImageCaption(ctx, id, "", "")
+					continue
+				}
 				p.EnqueueCaption(id)
 			}
 		}
@@ -236,14 +247,27 @@ func (p *Pipeline) processDownload(id string) {
 	sha := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(sha[:])
 
+	kind, kindErr := p.store.ImageSourceKind(ctx, id)
+	if kindErr != nil {
+		p.log.Error("resolve image source kind", "id", id, "err", kindErr)
+	}
+	captionGroup := p.cfg.Caption.Enabled && p.vlm != nil && kind == model.ChatGroup
+
 	p.registryMu.Lock()
 	defer p.registryMu.Unlock()
 
 	if existing, err := p.store.GetImageBySHA(ctx, shaHex); err == nil && existing != nil && existing.ID != id {
 		_ = p.store.SetImageDuplicate(ctx, id, existing.ID)
-		if existing.Status == model.ImageFailed {
-			if err := p.store.RequeueImage(ctx, existing.ID); err == nil {
-				p.EnqueueCaption(existing.ID)
+		if captionGroup {
+			switch {
+			case existing.Status == model.ImageFailed:
+				if err := p.store.RequeueImage(ctx, existing.ID); err == nil {
+					p.EnqueueCaption(existing.ID)
+				}
+			case existing.Status == model.ImageDone && existing.Caption == "":
+				if err := p.store.QueueImageCaption(ctx, existing.ID); err == nil {
+					p.EnqueueCaption(existing.ID)
+				}
 			}
 		}
 		return
@@ -279,7 +303,7 @@ func (p *Pipeline) processDownload(id string) {
 	a.DHash = hash.DHash
 	a.HasHashes = true
 	a.Status = model.ImagePendingCaption
-	if !p.cfg.Caption.Enabled || p.vlm == nil {
+	if !captionGroup {
 		a.Status = model.ImageDone
 	}
 	a.LocalPath = local

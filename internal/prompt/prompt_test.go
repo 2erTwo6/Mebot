@@ -209,3 +209,52 @@ func TestBuildGroupWebSearchInstruction(t *testing.T) {
 		t.Fatal("web search instruction leaked when disabled")
 	}
 }
+
+func TestBuildPrivateNeverUsesCaptions(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "x.jpg")
+	if err := os.WriteFile(imgPath, []byte("fake-jpeg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}
+	images := map[string]model.ImageAsset{
+		"img": {ID: "img", Status: model.ImageDone, Caption: "不该出现在私聊的转述",
+			LocalPath: imgPath, MIME: "image/jpeg"},
+	}
+
+	withVision := BuildPrivate("sys", msgs, images, true)
+	last := withVision[len(withVision)-1]
+	parts, ok := last.Content.([]llm.ContentPart)
+	if !ok {
+		t.Fatalf("content = %#v", last.Content)
+	}
+	hasImage := false
+	for _, part := range parts {
+		if part.Type == "text" && strings.Contains(part.Text, "不该出现在私聊的转述") {
+			t.Fatalf("private prompt used caption: %#v", parts)
+		}
+		if part.Type == "image_url" {
+			hasImage = true
+		}
+	}
+	if !hasImage {
+		t.Fatalf("private vision prompt missing image: %#v", parts)
+	}
+
+	withoutVision := BuildPrivate("sys", msgs, images, false)
+	text, _ := withoutVision[len(withoutVision)-1].Content.(string)
+	if strings.Contains(text, "不该出现在私聊的转述") {
+		t.Fatalf("private non-vision prompt used caption: %q", text)
+	}
+	if !strings.Contains(text, "[图片]") {
+		t.Fatalf("private non-vision placeholder = %q", text)
+	}
+
+	images["img"] = model.ImageAsset{ID: "img", Status: model.ImagePendingCaption, LocalPath: imgPath}
+	pending := BuildPrivate("sys", msgs, images, false)
+	pendingText, _ := pending[len(pending)-1].Content.(string)
+	if strings.Contains(pendingText, "转述处理中") {
+		t.Fatalf("private prompt should not wait for captions: %q", pendingText)
+	}
+}

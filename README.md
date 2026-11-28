@@ -6,7 +6,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 协议端只接 OneBot v11，推荐用 [SnowLuma](https://github.com/SnowLuma/SnowLuma) 反向 WebSocket 接入。
 - 只做 QQ；不做 WebUI、插件市场、多平台、TTS/RAG/MCP。
 - 群聊和私聊都只有一个会话、一条历史；不再有"对话"这一层。
-- 图片后台 VLM 转述 + pHash/dHash 去重；未完成转述时按多模态原图或文本占位符回退。
+- 群聊图片后台 VLM 转述 + pHash/dHash 去重；私聊固定不转述，直接把原图交给支持视觉的前台模型。
 - 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务、定时任务和交付；worker 在独立上下文执行并可在需要时反问。
 - 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
 - 可选 Tavily 联网搜索：后台 worker 和群聊可调用 `web_search` / `web_extract`；前台不直接联网，只能派活。
@@ -91,10 +91,10 @@ export LLM_MODEL='your-chat-model'
 
 模型要求：
 
-- `llm.group` 走 OpenAI-compatible `/chat/completions`；如果希望机器人能看未完成转述的图片，设置 `supports_vision: true` 并使用多模态模型。
+- `llm.group` 走 OpenAI-compatible `/chat/completions`；群聊图片转述未完成时，`supports_vision: true` 的模型会直接看原图，否则使用文本占位。
 - 私有 worker 需要支持 tool calling 的模型；frontdesk 也建议用支持 tool calling 的模型。
 - 启用 `web_search` 后，群聊模型也需要支持 tool calling；群聊会最多进行 4 轮工具调用，然后强制直接回答。
-- `image.caption.enabled: true` 时还必须配置 `llm.vlm`，否则启动会报错。
+- `image.caption.enabled: true` 只影响群聊图片；私聊固定不转述。开启群聊转述时还必须配置 `llm.vlm`，否则启动会报错。
 
 ### 3. 接入 SnowLuma
 
@@ -135,7 +135,8 @@ go build -o bin/mebot ./cmd/mebot
 - 默认触发：@ 机器人、回复机器人的消息、唤醒前缀、关键词。
 - 一个群一条历史，只能 `/clear` 清空。
 - 生成时取消息快照：只基于触发时（实际开始生成时）已经入库的消息；生成期间的新消息不会进入这次请求。
-- 图片转述未完成时：
+- 群聊图片会走 VLM 转述（`image.caption.enabled`）；私聊图片固定不转述，直接交给支持视觉的前台模型。
+- 群聊图片转述未完成时：
   - 群模型支持视觉：直接把原图发给模型；
   - 不支持视觉：使用 `[图片: 转述处理中]` 占位；
   - 已完成的转述优先使用文本描述，节省 token。
@@ -155,7 +156,7 @@ go build -o bin/mebot ./cmd/mebot
 
 只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念。如果前台正在处理一轮回复，此时再发消息会直接收到“正在处理之前的任务…”并等待，不会入库。任何 `/` 开头的未知命令只会得到“指令不存在”，不会触发模型或进入上下文。
 
-纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。
+纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。私聊图片固定不做 VLM 转述：前台模型支持视觉时直接看原图，否则只显示 `[图片]`。
 
 ```text
 /clear            清空私聊历史
@@ -240,7 +241,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `internal/onebot` | 反向 WS、事件解析、action RPC |
 | `internal/store` | SQLite schema、迁移、所有 SQL |
 | `internal/model` | 领域类型 |
-| `internal/media` | 下载、缩放、去重、VLM 转述 |
+| `internal/media` | 下载、缩放、去重、群聊 VLM 转述 |
 | `internal/imagehash` | pHash / dHash |
 | `internal/llm` | OpenAI-compatible 客户端、tool calling |
 | `internal/prompt` | 群/私聊上下文、图片回退、token 预算 |
@@ -266,7 +267,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 1. 下载后计算 sha256、pHash、dHash。
 2. 完全相同 bytes 直接复用。
 3. 否则在最近 `image.dedup.window` 的 canonical 图片中找候选；`pHash 距离 <= phash_distance` 且 `dHash 距离 <= dhash_distance` 视为近似重复。
-4. 重复图片的 `canonical_id` 指向首图，prompt 通过 canonical 的 caption 解析，不会重复调用 VLM。
+4. 重复图片的 `canonical_id` 指向首图，群聊 prompt 通过 canonical 的 caption 解析，不会重复调用 VLM；私聊始终用原图。
 5. VLM 失败重试 `image.caption.retries` 次；全部失败后标记 `failed`，后续同图再次出现可以重新入队。
 
 ### 并发与一致性
@@ -294,7 +295,8 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `groups.context` | 群 prompt 的 token / 消息数预算 |
 | `groups.proactive` | 主动接话；默认关闭 |
 | `llm.group` | 群聊模型 |
-| `llm.vlm` | 图片转述模型；仅 `image.caption.enabled: true` 时需要 |
+| `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要 |
+| `image.caption` | 群聊图片 VLM 转述；私聊固定关闭 |
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
 | `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |

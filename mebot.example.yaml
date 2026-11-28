@@ -54,8 +54,8 @@ llm:
     supports_vision: true
     timeout: 120s
 
-  # 默认不启用图片转述（group 模型自己看原图即可）。
-  # 如果要启用：设置 image.caption.enabled: true，并补上下面这段：
+  # 图片转述只用于群聊；私聊固定不转述，直接把原图交给支持视觉的前台模型。
+  # 要启用群聊转述：设置 image.caption.enabled: true，并补上下面这段：
   # vlm:
   #   base_url: "https://your-vlm-endpoint/v1"
   #   api_key: "sk-..."
@@ -76,7 +76,7 @@ image:
   max_bytes: 20971520    # 20 MiB
   download_timeout: 30s
   caption:
-    enabled: false       # 开启前先配置 llm.vlm
+    enabled: false       # 仅群聊生效；私聊固定不转述。开启前先配置 llm.vlm
     concurrency: 1
     retries: 2
     max_images_per_request: 6
