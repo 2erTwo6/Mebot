@@ -112,3 +112,34 @@ func TestParseActiveWindow(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestNoTimeoutEndpoints(t *testing.T) {
+	raw := `
+owner_qq: 1
+onebot:
+  access_token: tok
+llm:
+  group:
+    base_url: https://example.com/v1
+    model: g
+  private:
+    worker:
+      model: w
+      timeout: none
+image:
+  caption:
+    enabled: false
+agent:
+  task_timeout: 0s
+`
+	cfg, err := Parse([]byte(raw), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Private.Worker.Timeout.D() >= 0 {
+		t.Fatalf("worker timeout = %v, want negative (no timeout)", cfg.LLM.Private.Worker.Timeout.D())
+	}
+	if cfg.Agent.TaskTimeout.D() != 0 {
+		t.Fatalf("task timeout = %v, want 0", cfg.Agent.TaskTimeout.D())
+	}
+}

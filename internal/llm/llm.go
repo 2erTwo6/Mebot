@@ -112,8 +112,12 @@ func New(cfg config.Endpoint, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
 	}
+	// A negative timeout means "no timeout"; zero keeps the legacy 120s
+	// default for endpoints that never set one.
 	timeout := cfg.Timeout.D()
-	if timeout <= 0 {
+	if timeout < 0 {
+		timeout = 0
+	} else if timeout == 0 {
 		timeout = 120 * time.Second
 	}
 	base := strings.TrimRight(cfg.BaseURL, "/")

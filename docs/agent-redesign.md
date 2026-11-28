@@ -102,7 +102,7 @@ agent:
   max_parallel_tasks: 5
   frontdesk_steps: 0   # 0 = 不限
   max_steps: 0         # 0 = 不限
-  task_timeout: 30m
+  task_timeout: 0s   # 0 = 不限
   ask_timeout: 30m
   revoke_steps: 0      # 0 = 不限
   frontdesk_bash_timeout: 120s
@@ -113,6 +113,7 @@ agent:
 ## 已知取舍
 
 - `ask` 阻塞占槽位；5 个并发里有一个在等人回答时，实际可派活数量会减少。
+- 任务、恢复、前台轮次都没有总时长上限；只有前台单次 LLM 请求 300 秒、后台不设限、bash 和 ask 仍有时间限制。
 - 撤回不保证还原工作区外的副作用（装包、网络请求、家目录改动），只靠模型尽力恢复。
 - 前台只读沙箱能读整机，包括 `mebot.env` 里的密钥；这是 owner-only 场景下的取舍。
 - 没有排队；忙时用户会收到"后台任务已满"。

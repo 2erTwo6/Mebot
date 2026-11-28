@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -192,7 +191,11 @@ func (m *Manager) execute(tr *taskRun) {
 		m.closeTask(tr, model.TaskFinished, "", "创建工作目录失败: "+err.Error(), nil)
 		return
 	}
-	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.Agent.TaskTimeout.D())
+	ctx, cancel := context.WithCancel(m.ctx)
+	if d := m.cfg.Agent.TaskTimeout.D(); d > 0 {
+		cancel()
+		ctx, cancel = context.WithTimeout(m.ctx, d)
+	}
 	tr.setCtx(ctx)
 	defer cancel()
 
@@ -215,8 +218,9 @@ func (m *Manager) execute(tr *taskRun) {
 	}
 
 	if tr.isRevoked() {
-		// Restore runs on a fresh budget: the main task may already be old.
-		rctx, rcancel := context.WithTimeout(m.ctx, 10*time.Minute)
+		// Restore runs on the manager context: no time budget, only shutdown
+		// or a user revoke can stop it.
+		rctx, rcancel := context.WithCancel(m.ctx)
 		defer rcancel()
 		restore := append(messages, llm.UserText(revokeInstruction))
 		restored, msgs, rusage, _ := m.runWorker(rctx, tr, restore, m.cfg.Agent.RevokeSteps, false)
@@ -322,7 +326,7 @@ func (m *Manager) restoreFinished(tr *taskRun, messages []llm.Message) {
 		delete(m.restores, tr.task.ID)
 		m.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(m.ctx, 10*time.Minute)
+	ctx, cancel := context.WithCancel(m.ctx)
 	defer cancel()
 	runID := uuid.NewString()
 	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "restore", m.worker.Model(), store.NowMS())

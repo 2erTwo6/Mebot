@@ -35,6 +35,11 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 		*d = 0
 		return nil
 	}
+	switch strings.ToLower(raw) {
+	case "none", "off", "unlimited":
+		*d = Duration(-1)
+		return nil
+	}
 	parsed, err := time.ParseDuration(raw)
 	if err != nil {
 		return fmt.Errorf("invalid duration %q: %w", raw, err)
@@ -335,8 +340,8 @@ func defaults() *Config {
 			Group: Endpoint{Timeout: Duration(120 * time.Second), MaxTokens: 800, Temperature: 0.7},
 			VLM:   Endpoint{Timeout: Duration(180 * time.Second), MaxTokens: 400, Temperature: 0.2},
 			Private: PrivateLLM{
-				Orchestrator: Endpoint{Timeout: Duration(120 * time.Second), MaxTokens: 1500, Temperature: 0.5},
-				Worker:       Endpoint{Timeout: Duration(300 * time.Second), MaxTokens: 3000, Temperature: 0.3},
+				Orchestrator: Endpoint{Timeout: Duration(300 * time.Second), MaxTokens: 1500, Temperature: 0.5},
+				Worker:       Endpoint{Timeout: Duration(-1), MaxTokens: 3000, Temperature: 0.3},
 			},
 		},
 		Image: ImageConfig{
@@ -366,7 +371,7 @@ func defaults() *Config {
 			MaxParallelTasks:     5,
 			FrontdeskSteps:       0,
 			MaxSteps:             0,
-			TaskTimeout:          Duration(30 * time.Minute),
+			TaskTimeout:          0,
 			AskTimeout:           Duration(30 * time.Minute),
 			RevokeSteps:          0,
 			FrontdeskBashTimeout: Duration(120 * time.Second),
@@ -465,8 +470,8 @@ func (c *Config) Validate() error {
 	if c.Agent.MaxSteps < 0 {
 		c.Agent.MaxSteps = 0
 	}
-	if c.Agent.TaskTimeout <= 0 {
-		c.Agent.TaskTimeout = Duration(30 * time.Minute)
+	if c.Agent.TaskTimeout < 0 {
+		c.Agent.TaskTimeout = 0
 	}
 	if c.Agent.AskTimeout <= 0 {
 		c.Agent.AskTimeout = Duration(30 * time.Minute)
