@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -389,4 +390,240 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("image message and acknowledgement were not stored")
+}
+
+func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
+	st, _ := store.Open(t.TempDir() + "/test.db")
+	defer st.Close()
+	var calls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"不该出现"},"finish_reason":"stop"}]}`))
+	}))
+	defer llmSrv.Close()
+	cfg := &config.Config{
+		OwnerQQ: 42, BotName: "Mebot",
+		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
+		Groups: config.GroupsConfig{Context: config.ContextConfig{MaxMessages: 100}},
+		LLM: config.LLMConfig{
+			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
+			Private: config.PrivateLLM{
+				Orchestrator: config.Endpoint{BaseURL: llmSrv.URL, Model: "o", Timeout: config.Duration(5 * time.Second)},
+				Worker:       config.Endpoint{BaseURL: llmSrv.URL, Model: "w", Timeout: config.Duration(5 * time.Second)},
+			},
+		},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
+			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
+			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ob := onebot.NewServer(cfg.OneBot, nil)
+	mp := media.New(st, cfg.Image, t.TempDir(), nil, nil)
+	re := reply.New(st, cfg, llm.New(cfg.LLM.Group, nil), ob, nil)
+	am := agent.New(st, cfg, llm.New(cfg.LLM.Private.Orchestrator, nil), llm.New(cfg.LLM.Private.Worker, nil), ob, nil)
+	application := New(cfg, nil, st, ob, mp, re, am)
+	mp.Start(ctx)
+	re.Start(ctx)
+	am.Start(ctx)
+	go application.Run(ctx)
+	defer application.Close()
+	defer ob.Close()
+	ts := httptest.NewServer(ob.Handler())
+	defer ts.Close()
+	c := dialWS(t, ts, "tok", "999")
+	defer c.Close()
+
+	event := map[string]any{
+		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+		"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 31,
+		"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
+		"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "/foo"}}},
+	}
+	body, _ := json.Marshal(event)
+	if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var action struct {
+		Action string `json:"action"`
+		Echo   string `json:"echo"`
+		Params struct {
+			Message []struct {
+				Type string         `json:"type"`
+				Data map[string]any `json:"data"`
+			} `json:"message"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(raw, &action); err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	for _, seg := range action.Params.Message {
+		if seg.Type == "text" {
+			text += seg.Data["text"].(string)
+		}
+	}
+	if !strings.Contains(text, "指令不存在：/foo") {
+		t.Fatalf("reply = %q", text)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("llm calls = %d", calls.Load())
+	}
+	sess, _ := st.GetSession(ctx, "qq:private:42")
+	if sess != nil {
+		if n, _ := st.CountMessages(ctx, sess.ID); n != 0 {
+			t.Fatalf("messages = %d, slash command must not enter context", n)
+		}
+	}
+}
+
+func TestPrivateBusyAndStop(t *testing.T) {
+	st, _ := store.Open(t.TempDir() + "/test.db")
+	defer st.Close()
+	var gateMu sync.Mutex
+	gate := make(chan struct{})
+	getGate := func() chan struct{} { gateMu.Lock(); defer gateMu.Unlock(); return gate }
+	openGate := func() {
+		gateMu.Lock()
+		old := gate
+		gate = make(chan struct{})
+		gateMu.Unlock()
+		close(old)
+	}
+	entered := make(chan struct{}, 8)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-getGate():
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"回答"},"finish_reason":"stop"}]}`))
+		case <-r.Context().Done():
+			return
+		}
+	}))
+	defer llmSrv.Close()
+	defer openGate()
+	defer openGate()
+	cfg := &config.Config{
+		OwnerQQ: 42, BotName: "Mebot",
+		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
+		Groups: config.GroupsConfig{Context: config.ContextConfig{MaxMessages: 100}},
+		LLM: config.LLMConfig{
+			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(30 * time.Second)},
+			Private: config.PrivateLLM{
+				Orchestrator: config.Endpoint{BaseURL: llmSrv.URL, Model: "o", Timeout: config.Duration(30 * time.Second)},
+				Worker:       config.Endpoint{BaseURL: llmSrv.URL, Model: "w", Timeout: config.Duration(30 * time.Second)},
+			},
+		},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
+		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
+			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
+			FrontdeskBashTimeout: config.Duration(2 * time.Second), MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ob := onebot.NewServer(cfg.OneBot, nil)
+	mp := media.New(st, cfg.Image, t.TempDir(), nil, nil)
+	re := reply.New(st, cfg, llm.New(cfg.LLM.Group, nil), ob, nil)
+	am := agent.New(st, cfg, llm.New(cfg.LLM.Private.Orchestrator, nil), llm.New(cfg.LLM.Private.Worker, nil), ob, nil)
+	application := New(cfg, nil, st, ob, mp, re, am)
+	mp.Start(ctx)
+	re.Start(ctx)
+	am.Start(ctx)
+	go application.Run(ctx)
+	defer application.Close()
+	defer ob.Close()
+	ts := httptest.NewServer(ob.Handler())
+	defer ts.Close()
+	c := dialWS(t, ts, "tok", "999")
+	defer c.Close()
+
+	send := func(id int, text string) {
+		event := map[string]any{
+			"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
+			"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": id,
+			"sender":  map[string]any{"user_id": 42, "nickname": "owner"},
+			"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": text}}},
+		}
+		body, _ := json.Marshal(event)
+		if err := c.WriteMessage(websocket.TextMessage, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readText := func() string {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var action struct {
+			Action string `json:"action"`
+			Echo   string `json:"echo"`
+			Params struct {
+				Message []struct {
+					Type string         `json:"type"`
+					Data map[string]any `json:"data"`
+				} `json:"message"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &action); err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := json.Marshal(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 7777}, "echo": action.Echo})
+		if err := c.WriteMessage(websocket.TextMessage, resp); err != nil {
+			t.Fatal(err)
+		}
+		var text string
+		for _, seg := range action.Params.Message {
+			if seg.Type == "text" {
+				text += seg.Data["text"].(string)
+			}
+		}
+		return text
+	}
+
+	send(41, "第一条")
+	<-entered
+	send(42, "第二条")
+	if got := readText(); !strings.Contains(got, "正在处理之前的任务") {
+		t.Fatalf("busy reply = %q", got)
+	}
+	openGate()
+	if got := readText(); got != "回答" {
+		t.Fatalf("first reply = %q", got)
+	}
+
+	send(43, "第三条")
+	<-entered
+	send(44, "/stop")
+	if got := readText(); !strings.Contains(got, "已停止当前处理") {
+		t.Fatalf("stop reply = %q", got)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	sess, _ := st.GetSession(ctx, "qq:private:42")
+	if sess == nil {
+		t.Fatal("session missing")
+	}
+	max, _ := st.MaxMessageID(ctx, sess.ID)
+	msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, max, 50)
+	var users, assistants int
+	for _, m := range msgs {
+		if m.Role == "user" {
+			users++
+			if m.PlainText() == "第二条" {
+				t.Fatal("busy message must not enter context")
+			}
+		} else {
+			assistants++
+		}
+	}
+	if users != 2 || assistants != 1 {
+		t.Fatalf("users=%d assistants=%d msgs=%#v", users, assistants, msgs)
+	}
 }

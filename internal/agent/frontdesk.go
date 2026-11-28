@@ -23,7 +23,7 @@ func (m *Manager) frontdeskSystem(sessionID string) string {
 - 交付产品用 send_file（会把文件复制到共享目录并上传给用户）。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；直接 cat 或把路径写进任务提示词，不要猜路径。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
-- 用户明确要求取消或还原某个任务时用 revoke；撤回会等当前命令结束后让 worker 恢复原状，完成后再通知你。
+- 需要催促、补充要求、改变方向或让后台停止并还原时，用 interject 给指定任务传话；worker 会在下一次模型调用前看到。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
 dispatch 的任务提示词建议包含（格式不强制）：
 目标：…
@@ -182,9 +182,35 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		return fmt.Sprintf("任务已派发：#%s《%s》，状态：运行中。完成后会以系统通知告诉你。", shortID(t.ID), t.Title), nil
 	case "view_tasks":
 		var args struct {
-			Limit int `json:"limit"`
+			Limit  int    `json:"limit"`
+			TaskID string `json:"task_id"`
 		}
 		_ = json.Unmarshal(raw, &args)
+		if strings.TrimSpace(args.TaskID) != "" {
+			task, err := m.FindTask(ctx, session.ID, args.TaskID)
+			if err != nil {
+				return "", err
+			}
+			limit := args.Limit
+			if limit == 0 {
+				limit = 20
+			}
+			calls, err := m.store.ListBashCalls(ctx, task.ID, limit)
+			if err != nil {
+				return "", err
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "#%s [%s] %s\n", shortID(task.ID), statusWord(task.Status), task.Title)
+			if len(calls) == 0 {
+				b.WriteString("还没有 bash 调用记录。")
+			} else {
+				fmt.Fprintf(&b, "bash 调用记录（%d 条）：\n", len(calls))
+				for _, c := range calls {
+					fmt.Fprintf(&b, "%s  %s\n", time.UnixMilli(c.CreatedAt).Format("15:04:05"), c.Description)
+				}
+			}
+			return strings.TrimSpace(b.String()), nil
+		}
 		limit := args.Limit
 		if limit <= 0 {
 			limit = 5
@@ -204,9 +230,10 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 			fmt.Fprintf(&b, "#%s [%s] %s\n", shortID(t.ID), statusWord(t.Status), t.Title)
 		}
 		return strings.TrimSpace(b.String()), nil
-	case "revoke":
+	case "interject":
 		var args struct {
-			TaskID string `json:"task_id"`
+			TaskID  string `json:"task_id"`
+			Message string `json:"message"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", err
@@ -215,10 +242,10 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		if err != nil {
 			return "", err
 		}
-		if err := m.RevokeTask(ctx, session.ID, task.ID); err != nil {
+		if err := m.Interject(ctx, session.ID, task.ID, args.Message); err != nil {
 			return "", err
 		}
-		return "已请求撤回；恢复完成后再通知你。", nil
+		return "已转达给后台任务。", nil
 	case "answer_task":
 		var args struct {
 			TaskID string `json:"task_id"`
@@ -292,20 +319,22 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 				},
 				"required": []string{"title", "prompt"},
 			}),
-		llm.NewTool("view_tasks", "查看最近的任务，默认 5 条；运行中的排在前面。",
+		llm.NewTool("view_tasks", "不传 task_id：列出最近任务（默认 5 条）。传 task_id：查看该任务最近的 bash 调用描述，用来判断进度。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"limit": map[string]any{"type": "integer", "description": "返回条数，默认 5，上限 50"},
+					"task_id": map[string]any{"type": "string", "description": "任务 id 或前缀；省略则只列任务"},
+					"limit":   map[string]any{"type": "integer", "description": "条数；查任务时默认 20，传 -1 看全部；列任务时默认 5，上限 50"},
 				},
 			}),
-		llm.NewTool("revoke", "撤回一个任务：运行中的会等当前命令结束后让 worker 恢复原状；已结束的也会执行恢复流程。",
+		llm.NewTool("interject", "给运行中的后台任务传一句话：可以催促、补充要求、改变方向，或让它停止并恢复原状。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"task_id": map[string]any{"type": "string", "description": "任务 id 或其前缀"},
+					"message": map[string]any{"type": "string", "description": "要转达给 worker 的话"},
 				},
-				"required": []string{"task_id"},
+				"required": []string{"task_id", "message"},
 			}),
 		llm.NewTool("answer_task", "回答后台 worker 提出的问题。",
 			map[string]any{

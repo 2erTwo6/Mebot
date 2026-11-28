@@ -184,6 +184,16 @@ type Task struct {
 	FinishedAt   int64
 }
 
+// BashCall is one bash invocation recorded for a running task, used to give
+// the frontdesk a human-readable progress trail.
+type BashCall struct {
+	ID          int64
+	TaskID      string
+	Description string
+	Command     string
+	CreatedAt   int64
+}
+
 // TriggerReason explains why the group model was woken up.
 type TriggerReason string
 

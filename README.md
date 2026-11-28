@@ -100,7 +100,9 @@ go build -o bin/mebot ./cmd/mebot
 
 ### 私聊
 
-只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念。纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。
+只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念。如果前台正在处理一轮回复，此时再发消息会直接收到“正在处理之前的任务…”并等待，不会入库；`/stop` 可以立即中断这一轮。任何 `/` 开头的未知命令只会得到“指令不存在”，不会触发模型或进入上下文。
+
+纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。
 
 ```text
 /clear            清空私聊历史
@@ -112,9 +114,9 @@ go build -o bin/mebot ./cmd/mebot
 
 私聊由两个角色组成：
 
-1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `ls`、`tree`、`cat`、`bash`（只读沙箱）、`send_file`、`dispatch`、`view_tasks`、`revoke`、`answer_task`。它自己不做实际工作，只理解需求、查看文件、派活、交付。
+1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `ls`、`tree`、`cat`、`bash`（只读沙箱）、`send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`。它自己不做实际工作，只理解需求、查看文件、派活、传话和交付。
 2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。工具只有三个：
-   - `bash`：一次性执行，必须传超时，上限 600 秒；
+   - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
 
@@ -125,7 +127,7 @@ go build -o bin/mebot ./cmd/mebot
 - 同时最多 5 个 worker 槽位（`agent.max_parallel_tasks`）；满了 `dispatch` 直接报忙，不排队。
 - worker 结束、提问、撤回完成，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。
 - `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
-- `revoke`：运行中的任务会等当前命令结束，然后注入撤回消息让 worker 恢复原状；已结束的任务会从保存的 transcript 恢复上下文再执行恢复。恢复完成后照常通知 frontdesk。
+- `interject`：给运行中的任务传话，可以催促、补充要求、改变方向，或让它停止并恢复原状。`/cancel` 命令仍然保留，用于直接撤回任务。
 - 交付文件：`send_file` 把文件复制到 `agent.outbox`，再通过 OneBot `upload_private_file` 以 `file://<outbox_mount>/<name>` 发给 SnowLuma。需要把宿主目录挂进 SnowLuma 容器（见下文部署）。
 
 群聊不接 frontdesk，也没有任何工具，行为不变。

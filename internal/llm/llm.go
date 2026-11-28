@@ -175,6 +175,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 			return resp, nil
 		}
 		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if !retry {
 			return nil, err
 		}
@@ -225,11 +228,17 @@ func (c *Client) once(ctx context.Context, payload []byte) (*Response, bool, err
 	start := time.Now()
 	httpResp, err := c.http.Do(httpReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
 		return nil, true, fmt.Errorf("llm request: %w", err)
 	}
 	defer httpResp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
 	if readErr != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
 		return nil, true, fmt.Errorf("read llm response: %w", readErr)
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {

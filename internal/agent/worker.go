@@ -51,6 +51,9 @@ func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Mes
 		if stopOnRevoke && tr.isRevoked() {
 			return last, messages, usage, nil
 		}
+		if notes := tr.drainInterject(); len(notes) > 0 {
+			messages = append(messages, llm.UserText("[前台插话]\n"+strings.Join(notes, "\n")))
+		}
 		resp, err := m.worker.Complete(ctx, llm.Request{Messages: messages, Tools: tools})
 		if err != nil {
 			return last, messages, usage, err
@@ -125,6 +128,7 @@ func (m *Manager) execWorkerTool(ctx context.Context, tr *taskRun, handlers map[
 		var args struct {
 			Command        string `json:"command"`
 			TimeoutSeconds int    `json:"timeout_seconds"`
+			Description    string `json:"description"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", "", err
@@ -132,11 +136,17 @@ func (m *Manager) execWorkerTool(ctx context.Context, tr *taskRun, handlers map[
 		if strings.TrimSpace(args.Command) == "" {
 			return "", "", errors.New("command is required")
 		}
+		if strings.TrimSpace(args.Description) == "" {
+			return "", "", errors.New("description is required: say what this command is for")
+		}
 		if args.TimeoutSeconds <= 0 {
 			return "", "", errors.New("timeout_seconds is required and must be positive")
 		}
 		if args.TimeoutSeconds > 600 {
 			args.TimeoutSeconds = 600
+		}
+		if err := m.store.AddBashCall(ctx, tr.task.ID, args.Description, args.Command); err != nil {
+			m.log.Warn("record bash call", "task", tr.task.ID, "err", err)
 		}
 		timeout := time.Duration(args.TimeoutSeconds) * time.Second
 		out, err := runBash(ctx, tr.workspace, args.Command, timeout, m.cfg.Agent.MaxOutputBytes)
@@ -171,14 +181,15 @@ func (m *Manager) execWorkerTool(ctx context.Context, tr *taskRun, handlers map[
 
 func (m *Manager) workerTools(tr *taskRun) ([]llm.Tool, map[string]toolHandler) {
 	tools := []llm.Tool{
-		llm.NewTool("bash", "在工作目录内一次性执行 bash 命令，输出超过上限会被截断。",
+		llm.NewTool("bash", "在工作目录内一次性执行 bash 命令，输出超过上限会被截断。description 必填，用一句话说明这条命令在做什么。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"command":         map[string]any{"type": "string", "description": "要执行的命令"},
 					"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数，必填，上限 600"},
+					"description":     map[string]any{"type": "string", "description": "一句话说明这条命令的目的，前台会用它了解进度"},
 				},
-				"required": []string{"command", "timeout_seconds"},
+				"required": []string{"command", "timeout_seconds", "description"},
 			}),
 		llm.NewTool("read_image", "读取一张本地图片并作为视觉输入返回给你。",
 			map[string]any{
@@ -240,6 +251,8 @@ func (m *Manager) ask(tr *taskRun, question string) (string, error) {
 	select {
 	case ans := <-pa.ch:
 		return ans, nil
+	case note := <-tr.interject:
+		return "前台插话：" + note, nil
 	case <-time.After(wait):
 		return "等待回答超时，请根据已有信息自行决定或结束任务。", nil
 	case <-ctx.Done():

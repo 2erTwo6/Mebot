@@ -798,3 +798,44 @@ func (s *Store) LatestAgentRunTranscript(ctx context.Context, taskID string) (st
 	}
 	return transcript, err
 }
+
+// AddBashCall records one worker bash invocation.
+func (s *Store) AddBashCall(ctx context.Context, taskID, description, command string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO task_bash_calls(task_id, description, command, created_at) VALUES(?,?,?,?)`,
+		taskID, description, command, NowMS())
+	return err
+}
+
+// ListBashCalls returns bash records for a task, oldest first. A negative limit
+// returns everything; zero defaults to the newest 20.
+func (s *Store) ListBashCalls(ctx context.Context, taskID string, limit int) ([]model.BashCall, error) {
+	if limit == 0 {
+		limit = 20
+	}
+	query := `SELECT id, task_id, description, command, created_at FROM task_bash_calls WHERE task_id = ? ORDER BY id DESC`
+	args := []any{taskID}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.BashCall
+	for rows.Next() {
+		var c model.BashCall
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.Description, &c.Command, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}

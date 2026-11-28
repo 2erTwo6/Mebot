@@ -39,15 +39,15 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 | `bash` | 只读沙箱：`systemd-run` + `ProtectSystem=strict` + `ProtectHome=read-only`，可联网，不能写本地文件 |
 | `send_file` | 复制到 outbox，再走 OneBot `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
-| `view_tasks` | 默认 5 条，运行中优先，其次按时间；只返回 id/状态/标题 |
-| `revoke` | 运行中：等当前工具结束后注入撤回消息；已结束：从 transcript 恢复上下文再执行 |
+| `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
+| `interject` | 给运行中的任务传话（催促/改需求/要求停止并恢复），worker 在下次模型调用前看到 |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
 
 ## 后台工具
 
 | 工具 | 说明 |
 |---|---|
-| `bash` | 一次性执行，`timeout_seconds` 必填，上限 600 |
+| `bash` | 一次性执行，`timeout_seconds` 和 `description` 必填，上限 600 |
 | `read_image` | 读取本地图片；工具结果只放文本占位，图片作为下一条 user 消息注入 |
 | `ask` | 向前台提问；内存阻塞等待，`agent.ask_timeout` 超时后返回"等待超时" |
 
@@ -69,6 +69,10 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 ### 失败处理
 
 模型报错或返回空内容时，直接把你收到的错误原文发给用户（前缀“出错了：”），不再有“我在，但这次没生成回复”这类兜底话术。
+
+### 忙碌与停止
+
+前台一轮生成期间，新的私聊消息不会入库也不会触发模型，直接回复“正在处理之前的任务，请等待，可输入/stop立刻停止，请在我处理完成后再次发送。”。`/stop` 会取消当前这一轮（LLM 请求与正在执行的工具），并回复“已停止当前处理。”。任何 `/` 开头的未知命令只回复“指令不存在”，不进入上下文。
 
 ### 触发规则
 

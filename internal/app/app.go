@@ -167,23 +167,35 @@ func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
 			return
 		}
 	}
+	if !a.agent.TryBeginUser(session.ID) {
+		a.sendPrivate(ctx, session.PeerID, busyReply)
+		return
+	}
 	a.downloadIncomingFiles(ctx, p)
 	msg, inserted, err := a.ingestMessage(ctx, p, session)
 	if err != nil {
+		a.agent.ReleaseUser(session.ID)
 		a.log.Error("ingest private message", "err", err)
 		return
 	}
 	if !inserted {
+		a.agent.ReleaseUser(session.ID)
 		return
 	}
-	if hasReplyText(p) {
-		a.agent.SubmitUser(session, msg)
+	if !hasReplyText(p) {
+		a.agent.ReleaseUser(session.ID)
+		if ack := mediaAck(p.Parts); ack != "" {
+			a.sendFixedReply(ctx, session, ack)
+		}
 		return
 	}
-	if ack := mediaAck(p.Parts); ack != "" {
-		a.sendFixedReply(ctx, session, ack)
+	if !a.agent.SubmitUser(session, msg) {
+		a.agent.ReleaseUser(session.ID)
+		a.sendPrivate(ctx, session.PeerID, busyReply)
 	}
 }
+
+const busyReply = "正在处理之前的任务，请等待，可输入/stop立刻停止，请在我处理完成后再次发送。"
 
 // mediaAck describes a media-only message for the fixed acknowledgement. It
 // returns "" for messages that are neither image nor file (stickers, faces).
@@ -329,7 +341,7 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 			return nil
 		})
 	default:
-		return false
+		a.sendGroup(ctx, p.PeerID, "指令不存在：/"+name)
 	}
 	return true
 }
@@ -372,10 +384,14 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 		}
 	case "tasks":
 		a.listTasks(ctx, session)
+	case "stop":
+		if !a.agent.Stop(session.ID) {
+			a.sendPrivate(ctx, session.PeerID, "当前没有正在处理的任务。")
+		}
 	case "status":
 		a.sendPrivate(ctx, session.PeerID, a.statusText())
 	default:
-		return false
+		a.sendPrivate(ctx, session.PeerID, "指令不存在：/"+name)
 	}
 	return true
 }
@@ -501,6 +517,7 @@ const groupHelp = `群聊命令（仅主人）：
 const privateHelp = `私聊命令：
 /clear            清空私聊历史
 /cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
+/stop             停止前台当前的处理
 /tasks            查看任务
 /status           查看运行状态
 /help             帮助`

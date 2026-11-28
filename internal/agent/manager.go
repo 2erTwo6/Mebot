@@ -110,16 +110,17 @@ func (m *Manager) Close() {
 	m.wg.Wait()
 }
 
-// SubmitUser enqueues a private user turn.
-func (m *Manager) SubmitUser(session *model.Session, msg *model.Message) {
+// SubmitUser enqueues a private user turn. The caller should have reserved the
+// session with TryBeginUser, so a busy frontdesk never queues two generations.
+func (m *Manager) SubmitUser(session *model.Session, msg *model.Message) bool {
 	if msg == nil {
-		return
+		return false
 	}
 	w := m.ensureWorker(session.ID)
 	if w == nil {
-		return
+		return false
 	}
-	m.enqueue(w, turn{kind: turnUser, messageID: msg.ID})
+	return m.enqueue(w, turn{kind: turnUser, messageID: msg.ID})
 }
 
 // SubmitControl enqueues a conversation-mutating operation in turn order.
@@ -166,6 +167,7 @@ func (m *Manager) Dispatch(ctx context.Context, session *model.Session, title, i
 		task:      task,
 		sessionID: session.ID,
 		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
+		interject: make(chan string, 16),
 	}
 	m.runs[task.ID] = tr
 	m.wg.Add(1)
@@ -305,6 +307,7 @@ func (m *Manager) RevokeTask(ctx context.Context, sessionID, taskID string) erro
 		sessionID: sessionID,
 		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
 		revoke:    true,
+		interject: make(chan string, 16),
 	}
 	m.mu.Lock()
 	if m.closed {
@@ -367,6 +370,78 @@ func (m *Manager) AnswerTask(sessionID, taskID, answer string) error {
 	return nil
 }
 
+// TryBeginUser reserves the frontdesk for one user turn. It returns false when
+// the session is already generating, so the caller can answer with the fixed
+// "busy" message without storing or queueing anything.
+func (m *Manager) TryBeginUser(sessionID string) bool {
+	w := m.ensureWorker(sessionID)
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.busy {
+		return false
+	}
+	w.busy = true
+	w.stopped = false
+	w.stopRequested = false
+	w.stopCurrent = nil
+	return true
+}
+
+// ReleaseUser clears a reservation when ingestion fails or the message is
+// acknowledged without a model call.
+func (m *Manager) ReleaseUser(sessionID string) {
+	m.mu.Lock()
+	w := m.sessions[sessionID]
+	m.mu.Unlock()
+	if w != nil {
+		w.finishTurn()
+	}
+}
+
+// Stop cancels the frontdesk generation currently running for the session.
+func (m *Manager) Stop(sessionID string) bool {
+	m.mu.Lock()
+	w := m.sessions[sessionID]
+	m.mu.Unlock()
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.busy {
+		return false
+	}
+	w.stopped = true
+	if w.stopCurrent != nil {
+		w.stopCurrent()
+	} else {
+		w.stopRequested = true
+	}
+	return true
+}
+
+// Interject forwards a frontdesk message to a running worker. The worker sees
+// it before its next model call, and it also interrupts a pending ask.
+func (m *Manager) Interject(ctx context.Context, sessionID, taskID, message string) error {
+	t, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if t == nil || t.SessionID != sessionID {
+		return errors.New("任务不存在")
+	}
+	m.mu.Lock()
+	tr := m.runs[taskID]
+	m.mu.Unlock()
+	if tr == nil {
+		return errors.New("任务不在运行中")
+	}
+	return tr.pushInterject(message)
+}
+
 func (m *Manager) ensureWorker(sessionID string) *sessionWorker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -407,9 +482,43 @@ func (m *Manager) notify(sessionID, text string) {
 }
 
 type sessionWorker struct {
-	manager   *Manager
-	sessionID string
-	ch        chan turn
+	manager       *Manager
+	sessionID     string
+	ch            chan turn
+	mu            sync.Mutex
+	busy          bool
+	stopped       bool
+	stopRequested bool
+	stopCurrent   context.CancelFunc
+}
+
+func (w *sessionWorker) beginTurn(cancel context.CancelFunc) {
+	w.mu.Lock()
+	w.busy = true
+	w.stopCurrent = cancel
+	if w.stopRequested {
+		w.stopRequested = false
+		w.stopped = true
+		cancel()
+	} else {
+		w.stopped = false
+	}
+	w.mu.Unlock()
+}
+
+func (w *sessionWorker) finishTurn() {
+	w.mu.Lock()
+	w.busy = false
+	w.stopped = false
+	w.stopRequested = false
+	w.stopCurrent = nil
+	w.mu.Unlock()
+}
+
+func (w *sessionWorker) wasStopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped
 }
 
 func (w *sessionWorker) run() {
@@ -437,7 +546,12 @@ func (w *sessionWorker) run() {
 
 func (w *sessionWorker) handleUser(t turn) {
 	m := w.manager
-	ctx := m.ctx
+	ctx, cancel := context.WithCancel(m.ctx)
+	w.beginTurn(cancel)
+	defer func() {
+		cancel()
+		w.finishTurn()
+	}()
 	msg, err := m.store.GetMessage(ctx, t.messageID)
 	if err != nil || msg == nil {
 		m.log.Error("load private user message", "message", t.messageID, "err", err)
@@ -458,6 +572,11 @@ func (w *sessionWorker) handleUser(t turn) {
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	text, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
+		if w.wasStopped() {
+			m.log.Info("frontdesk turn stopped", "session", w.sessionID)
+			_, _ = m.api.SendPrivate(m.ctx, session.PeerID, []onebot.Segment{onebot.Text("已停止当前处理。")})
+			return
+		}
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "message", t.messageID, "err", err)
 		m.sendError(ctx, session.PeerID, err)
 		return
@@ -467,7 +586,12 @@ func (w *sessionWorker) handleUser(t turn) {
 
 func (w *sessionWorker) handleNotice(text string) {
 	m := w.manager
-	ctx := m.ctx
+	ctx, cancel := context.WithCancel(m.ctx)
+	w.beginTurn(cancel)
+	defer func() {
+		cancel()
+		w.finishTurn()
+	}()
 	session, err := m.store.GetSession(ctx, w.sessionID)
 	if err != nil || session == nil {
 		m.log.Error("load private session", "session", w.sessionID, "err", err)
@@ -483,6 +607,11 @@ func (w *sessionWorker) handleNotice(text string) {
 	messages = append(messages, llm.UserText("[系统通知]\n"+text))
 	out, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
+		if w.wasStopped() {
+			m.log.Info("frontdesk notice stopped", "session", w.sessionID)
+			_, _ = m.api.SendPrivate(m.ctx, session.PeerID, []onebot.Segment{onebot.Text("已停止当前处理。")})
+			return
+		}
 		m.log.Error("frontdesk notice failed", "session", w.sessionID, "notice", truncate(text, 300), "err", err)
 		m.sendError(ctx, session.PeerID, err)
 		return
@@ -671,6 +800,31 @@ type taskRun struct {
 	revoke    bool
 	inTool    bool
 	ctx       context.Context
+	interject chan string
+}
+
+func (tr *taskRun) pushInterject(message string) error {
+	if tr.interject == nil {
+		return errors.New("任务不支持插话")
+	}
+	select {
+	case tr.interject <- message:
+		return nil
+	default:
+		return errors.New("插话队列已满，稍后再试")
+	}
+}
+
+func (tr *taskRun) drainInterject() []string {
+	var out []string
+	for {
+		select {
+		case m := <-tr.interject:
+			out = append(out, m)
+		default:
+			return out
+		}
+	}
 }
 
 func (tr *taskRun) setCtx(ctx context.Context) {

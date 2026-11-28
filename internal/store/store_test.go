@@ -167,3 +167,27 @@ func TestMessageReasoningRoundTrip(t *testing.T) {
 		t.Fatalf("reasoning = %q", got.Reasoning)
 	}
 }
+
+func TestBashCallsPerTask(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := st.AddBashCall(ctx, "task-a", "step", "echo hi"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AddBashCall(ctx, "task-b", "other", "true"); err != nil {
+		t.Fatal(err)
+	}
+	all, err := st.ListBashCalls(ctx, "task-a", -1)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("all=%d err=%v", len(all), err)
+	}
+	recent, err := st.ListBashCalls(ctx, "task-a", 2)
+	if err != nil || len(recent) != 2 {
+		t.Fatalf("recent=%d err=%v", len(recent), err)
+	}
+	if all[0].ID >= all[2].ID {
+		t.Fatal("calls should be oldest first")
+	}
+}
