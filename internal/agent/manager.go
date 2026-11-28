@@ -103,9 +103,6 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
-	for _, tr := range m.runs {
-		tr.requestRevoke()
-	}
 	m.mu.Unlock()
 	if m.cancel != nil {
 		m.cancel()
@@ -461,7 +458,7 @@ func (w *sessionWorker) handleUser(t turn) {
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	text, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
-		m.log.Error("frontdesk turn failed", "session", w.sessionID, "err", err)
+		m.log.Error("frontdesk turn failed", "session", w.sessionID, "message", t.messageID, "err", err)
 		m.sendError(ctx, session.PeerID, err)
 		return
 	}
@@ -486,7 +483,7 @@ func (w *sessionWorker) handleNotice(text string) {
 	messages = append(messages, llm.UserText("[系统通知]\n"+text))
 	out, reasoning, err := m.runFrontdesk(ctx, session, messages)
 	if err != nil {
-		m.log.Error("frontdesk notice failed", "session", w.sessionID, "err", err)
+		m.log.Error("frontdesk notice failed", "session", w.sessionID, "notice", truncate(text, 300), "err", err)
 		m.sendError(ctx, session.PeerID, err)
 		return
 	}

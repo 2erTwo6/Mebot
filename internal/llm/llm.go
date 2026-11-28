@@ -275,6 +275,10 @@ func (c *Client) once(ctx context.Context, payload []byte) (*Response, bool, err
 		Usage:            parsed.Usage,
 		Model:            parsed.Model,
 	}
+	if resp.Content == "" && len(resp.ToolCalls) == 0 {
+		c.log.Warn("provider returned empty completion", "finish_reason", resp.FinishReason,
+			"reasoning_len", len(resp.ReasoningContent), "body", truncate(string(body), 1200))
+	}
 	c.log.Debug("llm completion", "duration_ms", time.Since(start).Milliseconds(),
 		"prompt_tokens", resp.Usage.PromptTokens, "completion_tokens", resp.Usage.CompletionTokens,
 		"finish_reason", resp.FinishReason, "tool_calls", len(resp.ToolCalls))
@@ -295,7 +299,7 @@ func contentText(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &parts); err == nil {
 		var b strings.Builder
 		for _, p := range parts {
-			if p.Type == "text" {
+			if p.Type != "reasoning" && p.Type != "reasoning_content" {
 				b.WriteString(p.Text)
 			}
 		}
