@@ -53,17 +53,18 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 
 // Config is the root Mebot configuration.
 type Config struct {
-	OwnerQQ  int64        `yaml:"owner_qq"`
-	BotName  string       `yaml:"bot_name"`
-	Persona  string       `yaml:"persona"`
-	Timezone string       `yaml:"timezone"`
-	DataDir  string       `yaml:"data_dir"`
-	OneBot   OneBotConfig `yaml:"onebot"`
-	Groups   GroupsConfig `yaml:"groups"`
-	LLM      LLMConfig    `yaml:"llm"`
-	Image    ImageConfig  `yaml:"image"`
-	Agent    AgentConfig  `yaml:"agent"`
-	Log      LogConfig    `yaml:"log"`
+	OwnerQQ   int64           `yaml:"owner_qq"`
+	BotName   string          `yaml:"bot_name"`
+	Persona   string          `yaml:"persona"`
+	Timezone  string          `yaml:"timezone"`
+	DataDir   string          `yaml:"data_dir"`
+	OneBot    OneBotConfig    `yaml:"onebot"`
+	Groups    GroupsConfig    `yaml:"groups"`
+	LLM       LLMConfig       `yaml:"llm"`
+	Image     ImageConfig     `yaml:"image"`
+	Agent     AgentConfig     `yaml:"agent"`
+	WebSearch WebSearchConfig `yaml:"web_search"`
+	Log       LogConfig       `yaml:"log"`
 
 	Loc        *time.Location `yaml:"-"`
 	ConfigPath string         `yaml:"-"`
@@ -192,6 +193,18 @@ type AgentConfig struct {
 	RevokeSteps      int      `yaml:"revoke_steps"`
 	MaxOutputBytes   int      `yaml:"max_output_bytes"`
 	MaxFileBytes     int64    `yaml:"max_file_bytes"`
+}
+
+// WebSearchConfig controls the optional Tavily web search tool exposed to
+// workers and group chat.
+type WebSearchConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	Provider    string   `yaml:"provider"`
+	APIKey      string   `yaml:"api_key"`
+	BaseURL     string   `yaml:"base_url"`
+	Timeout     Duration `yaml:"timeout"`
+	MaxResults  int      `yaml:"max_results"`
+	SearchDepth string   `yaml:"search_depth"`
 }
 
 // LogConfig controls slog output.
@@ -353,6 +366,14 @@ func defaults() *Config {
 				Candidates:    5000,
 			},
 		},
+		WebSearch: WebSearchConfig{
+			Enabled:     false,
+			Provider:    "tavily",
+			BaseURL:     "https://api.tavily.com",
+			Timeout:     Duration(30 * time.Second),
+			MaxResults:  7,
+			SearchDepth: "basic",
+		},
 		Agent: AgentConfig{
 			Workspace:        "./data/workspace",
 			Outbox:           "./data/outbox",
@@ -475,6 +496,36 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.OutboxMount == "" {
 		c.Agent.OutboxMount = "/outbox"
+	}
+	c.WebSearch.Provider = strings.ToLower(strings.TrimSpace(c.WebSearch.Provider))
+	if c.WebSearch.Provider == "" {
+		c.WebSearch.Provider = "tavily"
+	}
+	if c.WebSearch.Provider != "tavily" {
+		return fmt.Errorf("web_search.provider 目前只支持 tavily")
+	}
+	if c.WebSearch.BaseURL == "" {
+		c.WebSearch.BaseURL = "https://api.tavily.com"
+	}
+	if c.WebSearch.Timeout <= 0 {
+		c.WebSearch.Timeout = Duration(30 * time.Second)
+	}
+	if c.WebSearch.MaxResults <= 0 {
+		c.WebSearch.MaxResults = 7
+	}
+	if c.WebSearch.MaxResults > 20 {
+		c.WebSearch.MaxResults = 20
+	}
+	switch strings.ToLower(c.WebSearch.SearchDepth) {
+	case "", "basic":
+		c.WebSearch.SearchDepth = "basic"
+	case "advanced":
+		c.WebSearch.SearchDepth = "advanced"
+	default:
+		return fmt.Errorf("web_search.search_depth must be basic or advanced")
+	}
+	if c.WebSearch.Enabled && strings.TrimSpace(c.WebSearch.APIKey) == "" {
+		return fmt.Errorf("web_search.api_key is required when web_search.enabled is true")
 	}
 	if c.Log.Level == "" {
 		c.Log.Level = "info"

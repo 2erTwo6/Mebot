@@ -28,6 +28,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/prompt"
 	"github.com/2erTwo6/mebot/internal/store"
 	"github.com/2erTwo6/mebot/internal/timeutil"
+	"github.com/2erTwo6/mebot/internal/websearch"
 )
 
 // Sender is the private-message surface: text and file uploads.
@@ -57,6 +58,7 @@ type Manager struct {
 	cfg       *config.Config
 	frontdesk *llm.Client
 	worker    *llm.Client
+	search    *websearch.Client
 	api       Sender
 	log       *slog.Logger
 	ctx       context.Context
@@ -91,6 +93,12 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 		asks:      make(map[string]*pendingAsk),
 		schedFail: make(map[string]*scheduleFailure),
 	}
+}
+
+// SetWebSearch enables the optional web_search/web_extract tools for backend
+// workers. The frontdesk never receives them.
+func (m *Manager) SetWebSearch(client *websearch.Client) {
+	m.search = client
 }
 
 // Start prepares the manager context and starts the scheduled-task loop.
@@ -224,7 +232,7 @@ func (m *Manager) execute(tr *taskRun) {
 	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS())
 
 	messages := []llm.Message{
-		llm.SystemText(workerSystem(tr.workspace, tr.task.Title)),
+		llm.SystemText(m.workerSystem(tr.workspace, tr.task.Title)),
 		llm.UserText(tr.task.Instructions),
 	}
 	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps, true)
@@ -354,7 +362,7 @@ func (m *Manager) RevokeTask(ctx context.Context, sessionID, taskID string) erro
 	}
 	if len(messages) == 0 {
 		messages = []llm.Message{
-			llm.SystemText(workerSystem(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title)),
+			llm.SystemText(m.workerSystem(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title)),
 			llm.UserText(task.Instructions),
 		}
 	}

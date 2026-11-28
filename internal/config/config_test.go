@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -141,5 +142,52 @@ agent:
 	}
 	if cfg.Agent.TaskTimeout.D() != 0 {
 		t.Fatalf("task timeout = %v, want 0", cfg.Agent.TaskTimeout.D())
+	}
+}
+
+func TestWebSearchConfig(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	t.Setenv("TEST_TAVILY_KEY", "tvly-test")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	body := minimalYAML + `
+web_search:
+  enabled: true
+  provider: tavily
+  api_key: "${TEST_TAVILY_KEY}"
+  timeout: 12s
+  max_results: 50
+  search_depth: advanced
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.WebSearch.Enabled || cfg.WebSearch.APIKey != "tvly-test" {
+		t.Fatalf("web search = %#v", cfg.WebSearch)
+	}
+	if cfg.WebSearch.MaxResults != 20 || cfg.WebSearch.Timeout.D().Seconds() != 12 ||
+		cfg.WebSearch.SearchDepth != "advanced" {
+		t.Fatalf("web search normalized = %#v", cfg.WebSearch)
+	}
+
+	badProvider := strings.Replace(body, "provider: tavily", "provider: brave", 1)
+	if err := os.WriteFile(path, []byte(badProvider), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected unsupported provider error")
+	}
+
+	missingKey := strings.Replace(body, `api_key: "${TEST_TAVILY_KEY}"`, `api_key: ""`, 1)
+	if err := os.WriteFile(path, []byte(missingKey), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected missing api key error")
 	}
 }

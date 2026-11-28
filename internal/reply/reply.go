@@ -17,6 +17,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/prompt"
 	"github.com/2erTwo6/mebot/internal/store"
+	"github.com/2erTwo6/mebot/internal/websearch"
 )
 
 // Sender is the OneBot send surface used by group replies.
@@ -26,11 +27,12 @@ type Sender interface {
 
 // Engine owns one goroutine per active group.
 type Engine struct {
-	store *store.Store
-	cfg   *config.Config
-	llm   *llm.Client
-	api   Sender
-	log   *slog.Logger
+	store  *store.Store
+	cfg    *config.Config
+	llm    *llm.Client
+	search *websearch.Client
+	api    Sender
+	log    *slog.Logger
 
 	mu      sync.Mutex
 	workers map[string]*groupWorker
@@ -68,6 +70,12 @@ func New(st *store.Store, cfg *config.Config, client *llm.Client, api Sender, lo
 		log:     log.With("component", "reply"),
 		workers: make(map[string]*groupWorker),
 	}
+}
+
+// SetWebSearch enables the optional web tools for group chat. The frontdesk
+// never receives them; workers get the same tools through the agent manager.
+func (e *Engine) SetWebSearch(client *websearch.Client) {
+	e.search = client
 }
 
 // Start creates the engine context.
@@ -263,8 +271,19 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		Trigger:        *t,
 		Images:         images,
 		Quotes:         quotes,
+		WebSearch:      w.engine.search != nil,
 	})
-	resp, err := w.engine.llm.Complete(w.engine.ctx, llm.Request{Messages: promptMessages})
+	var tools []llm.Tool
+	if w.engine.search != nil {
+		tools = websearch.Tools()
+	}
+	genCtx := w.engine.ctx
+	if len(tools) > 0 {
+		var cancel context.CancelFunc
+		genCtx, cancel = context.WithTimeout(genCtx, groupToolTimeout)
+		defer cancel()
+	}
+	text, err := w.completeGroup(genCtx, promptMessages, tools)
 	if err != nil {
 		w.engine.log.Error("group llm failed", "group_id", w.groupID, "reason", t.Reason, "err", err)
 		if t.Reason == model.TriggerMention || t.Reason == model.TriggerReplyToBot || t.Reason == model.TriggerWakePrefix {
@@ -272,7 +291,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		}
 		return
 	}
-	text := strings.TrimSpace(resp.Content)
+	text = strings.TrimSpace(text)
 	text = strings.TrimSpace(strings.ReplaceAll(text, "<silent/>", ""))
 	if text == "" {
 		return

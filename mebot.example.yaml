@@ -88,6 +88,16 @@ image:
     window: 720h
     candidates: 5000
 
+web_search:
+  # 仅后台 worker 和群聊可用；前台没有搜索工具，只能派活。
+  enabled: false
+  provider: tavily
+  api_key: "change-me"  # Tavily key；也可写成 "${TAVILY_API_KEY}"
+  base_url: https://api.tavily.com
+  timeout: 30s
+  max_results: 7       # 1-20
+  search_depth: basic  # basic | advanced
+
 agent:
   workspace: ./data/workspace
   # 交付文件的共享目录：Mebot 把文件复制到这里，再让 SnowLuma 从挂载点读取。

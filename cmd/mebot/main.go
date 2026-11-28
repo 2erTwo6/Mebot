@@ -22,6 +22,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/reply"
 	"github.com/2erTwo6/mebot/internal/store"
+	"github.com/2erTwo6/mebot/internal/websearch"
 )
 
 var version = "0.1.0"
@@ -80,6 +81,13 @@ func main() {
 	mediaPipeline.SetMessageFetcher(ob)
 	replyEngine := reply.New(st, cfg, groupLLM, ob, log)
 	agentManager := agent.New(st, cfg, orchestrator, workerLLM, ob, log)
+	if cfg.WebSearch.Enabled {
+		search := websearch.New(cfg.WebSearch, log)
+		replyEngine.SetWebSearch(search)
+		agentManager.SetWebSearch(search)
+		log.Info("web search enabled", "provider", cfg.WebSearch.Provider,
+			"max_results", cfg.WebSearch.MaxResults)
+	}
 	application := app.New(cfg, log, st, ob, mediaPipeline, replyEngine, agentManager)
 
 	mediaPipeline.Start(ctx)

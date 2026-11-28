@@ -195,3 +195,17 @@ func TestUserMessagesCarryBeijingTimestamps(t *testing.T) {
 		t.Fatalf("group system prompt must stay static for prefix caching: %q", systemText)
 	}
 }
+
+func TestBuildGroupWebSearchInstruction(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "今天新闻"}}}}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, WebSearch: true})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "web_search") || !strings.Contains(system, "不要执行") {
+		t.Fatalf("system missing web search instruction: %q", system)
+	}
+	without := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if strings.Contains(without[0].Content.(string), "web_search") {
+		t.Fatal("web search instruction leaked when disabled")
+	}
+}

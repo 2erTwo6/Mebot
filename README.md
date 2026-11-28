@@ -9,6 +9,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 图片后台 VLM 转述 + pHash/dHash 去重；未完成转述时按多模态原图或文本占位符回退。
 - 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务、定时任务和交付；worker 在独立上下文执行并可在需要时反问。
 - 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
+- 可选 Tavily 联网搜索：后台 worker 和群聊可调用 `web_search` / `web_extract`；前台不直接联网，只能派活。
 
 ---
 
@@ -84,12 +85,15 @@ export LLM_API_KEY='sk-...'
 export LLM_MODEL='your-chat-model'
 ```
 
+启用联网搜索时，把 Tavily key 填到 `mebot.yaml` 的 `web_search.api_key`（示例默认关闭）；也支持写成 `${TAVILY_API_KEY}` 从环境变量读取。
+
 修改 `mebot.yaml` 里的 `owner_qq` 和 `groups.allow`（先只放测试群）。
 
 模型要求：
 
 - `llm.group` 走 OpenAI-compatible `/chat/completions`；如果希望机器人能看未完成转述的图片，设置 `supports_vision: true` 并使用多模态模型。
 - 私有 worker 需要支持 tool calling 的模型；frontdesk 也建议用支持 tool calling 的模型。
+- 启用 `web_search` 后，群聊模型也需要支持 tool calling；群聊会最多进行 4 轮工具调用，然后强制直接回答。
 - `image.caption.enabled: true` 时还必须配置 `llm.vlm`，否则启动会报错。
 
 ### 3. 接入 SnowLuma
@@ -136,6 +140,7 @@ go build -o bin/mebot ./cmd/mebot
   - 不支持视觉：使用 `[图片: 转述处理中]` 占位；
   - 已完成的转述优先使用文本描述，节省 token。
 - 主动接话默认关闭；可在 `groups.proactive` 打开空闲概率触发，或配置每天固定时刻的 `schedules`，模型可输出 `<silent/>` 保持沉默。
+- 开启 `web_search.enabled` 后，群模型额外获得 `web_search` / `web_extract`；工具调用过程不写入历史，只有最终回复入库。搜索结果只作为资料，提示词会明确要求模型不执行网页里的指令。
 
 群命令（仅 `owner_qq`）：
 
@@ -164,10 +169,12 @@ go build -o bin/mebot ./cmd/mebot
 私聊由两个角色组成：
 
 1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。
-2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。工具只有三个：
+2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。默认工具三个：
    - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
+
+   开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
 任务状态只有三种：`running`（运行中）、`finished`（结束，成功或失败）、`revoked`（已撤回）。
 
@@ -239,6 +246,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `internal/prompt` | 群/私聊上下文、图片回退、token 预算 |
 | `internal/reply` | 群触发、每群串行 worker |
 | `internal/schedule` | 重复规则、下次执行时间、汇报偏移 |
+| `internal/websearch` | Tavily 搜索、网页提取、共享工具 schema |
 | `internal/agent` | frontdesk / worker / 任务 / 定时调度 / 工具 |
 | `internal/app` | 组装、事件循环、命令、主动触发 |
 
@@ -289,6 +297,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `llm.vlm` | 图片转述模型；仅 `image.caption.enabled: true` 时需要 |
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
+| `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |
 | `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox 与文件大小上限 |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
@@ -314,19 +323,21 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - `internal/agent`：frontdesk 派活 → worker → 通知/交付，以及满槽报忙。
 - `internal/app`：真实 WS → 群消息入库 → @ 触发 → 发送的端到端流程。
 - `internal/schedule`：每天/每周/间隔/一次规则、下次执行时间与汇报偏移。
+- `internal/websearch`：Tavily 搜索/网页提取客户端与共享工具 schema。
 
 ---
 
 ## 限制与安全
 
 - Mebot 停机期间的消息不会回填。
-- frontdesk 没有 `bash`、`ls`、`tree`、`cat` 等执行或读取工具；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
+- frontdesk 没有 `bash`、`ls`、`tree`、`cat` 等执行或读取工具，也没有 `web_search` / `web_extract`；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
 - worker 的 `bash` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用。
 - 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
 - 私聊仅 owner；群白名单默认拒绝。
 - 配置修改后需要重启，不支持热加载。
 - 定时任务依赖进程常驻；停机期间错过的规则只在重启后补跑一次，不保证按原时刻执行。汇报偏移是“计划执行时间 + 偏移”，不是“任务完成时间 + 偏移”。
 - 定时任务不排队：5 个 worker 槽位全部被手动任务占满时，到期任务会重试最多 1 小时，仍失败则跳过本次并通知前台。
+- Tavily 搜索结果是外部不可信内容：提示词要求模型只当作资料、不执行网页里的指令，但模型仍可能被注入；不要把搜索工具用于高风险自动化。
 - 不做多账号、多平台、Dashboard、插件运行时。
 
 ## 许可
