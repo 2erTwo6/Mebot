@@ -55,9 +55,10 @@ func NewServer(cfg config.OneBotConfig, log *slog.Logger) *Server {
 		events:  make(chan *Event, 256),
 		pending: make(map[string]chan *ActionResponse),
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 4096,
-			CheckOrigin:     func(*http.Request) bool { return true },
+			HandshakeTimeout: 10 * time.Second,
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			CheckOrigin:      func(*http.Request) bool { return true },
 		},
 	}
 }
@@ -87,6 +88,13 @@ func (s *Server) Handler() http.Handler {
 		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		conn.SetPongHandler(func(string) error {
 			return conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		})
+		conn.SetPingHandler(func(appData string) error {
+			_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+			c.writeMu.Lock()
+			defer c.writeMu.Unlock()
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
 		})
 		s.attach(c)
 		go s.readLoop(c)

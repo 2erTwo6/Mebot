@@ -249,6 +249,15 @@ func (p *Pipeline) processDownload(id string) {
 		return
 	}
 
+	imgCfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data))
+	if cfgErr != nil {
+		_ = p.store.SetImageFailed(ctx, id, "unsupported image: "+truncate(cfgErr.Error(), 300))
+		return
+	}
+	if imgCfg.Width <= 0 || imgCfg.Height <= 0 || int64(imgCfg.Width)*int64(imgCfg.Height) > 40_000_000 {
+		_ = p.store.SetImageFailed(ctx, id, fmt.Sprintf("image dimensions too large: %dx%d", imgCfg.Width, imgCfg.Height))
+		return
+	}
 	hash, imgCfg, err := imagehash.Decode(bytes.NewReader(data))
 	if err != nil {
 		_ = p.store.SetImageFailed(ctx, id, "unsupported image: "+truncate(err.Error(), 300))

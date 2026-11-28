@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,5 +179,95 @@ func TestGroupTriggerReasons(t *testing.T) {
 	p.SenderID = 999
 	if r, _ := GroupTriggerReason(ctx, st, cfg, s.ID, p, false); r != "" {
 		t.Fatalf("self reason = %q", r)
+	}
+}
+
+func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var promptText string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		for _, m := range body.Messages {
+			if s, ok := m.Content.(string); ok {
+				promptText += s + "\n"
+			}
+		}
+		mu.Unlock()
+		close(entered)
+		<-release
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer llmSrv.Close()
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Groups: config.GroupsConfig{
+			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
+			Context: config.ContextConfig{MaxTokens: 5000, MaxMessages: 100},
+		},
+		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: false}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+	}
+	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(10 * time.Second)}, nil)
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
+	engine := New(st, cfg, client, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	conv, _ := st.EnsureGroupConversation(ctx, s.ID, "g")
+	first := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "first message"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, first, nil); err != nil {
+		t.Fatal(err)
+	}
+	engine.Submit(model.Trigger{SessionID: s.ID, ConversationID: conv.ID, Reason: model.TriggerMention,
+		SenderName: "a", SelfID: 999}, 1, "g")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("llm not called")
+	}
+	late := &model.Message{SessionID: s.ID, ConversationID: conv.ID, Role: "user", SenderName: "b",
+		Parts: []model.Part{{Type: model.PartText, Text: "late message"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, late, nil); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case <-sender.ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reply not sent")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if max, _ := st.MaxMessageID(ctx, conv.ID); max > 0 {
+			msgs, _ := st.ListMessagesUpTo(ctx, conv.ID, max, 10)
+			if len(msgs) >= 2 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(promptText, "late message") {
+		t.Fatalf("snapshot leaked a later message: %s", promptText)
+	}
+	if !strings.Contains(promptText, "first message") {
+		t.Fatalf("prompt missing first message: %s", promptText)
 	}
 }

@@ -256,7 +256,11 @@ func (c *Client) once(ctx context.Context, payload []byte) (*Response, bool, err
 		if retry {
 			if ra := httpResp.Header.Get("Retry-After"); ra != "" {
 				if secs, err := strconv.Atoi(ra); err == nil && secs > 0 && secs <= 30 {
-					time.Sleep(time.Duration(secs) * time.Second)
+					select {
+					case <-ctx.Done():
+						return nil, false, ctx.Err()
+					case <-time.After(time.Duration(secs) * time.Second):
+					}
 				}
 			}
 		}

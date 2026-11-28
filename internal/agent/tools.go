@@ -31,12 +31,19 @@ func runBash(ctx context.Context, dir, command string, maxOut int) (string, erro
 	_ = os.MkdirAll(tmp, 0o755)
 	cmd := exec.CommandContext(ctx, "/bin/bash", "-lc", command)
 	cmd.Dir = dir
-	cmd.Env = []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + dir,
 		"LANG=C.UTF-8",
 		"TMPDIR=" + tmp,
 	}
+	for _, key := range []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {

@@ -384,6 +384,29 @@ func (s *Store) DeleteConversation(ctx context.Context, sessionID, conversationI
 	return tx.Commit()
 }
 
+// ClearConversationUpTo deletes messages with id <= maxID. This is used by
+// /clear after capturing a boundary, so messages sent after the command are
+// not accidentally removed while the command waits behind a generation.
+func (s *Store) ClearConversationUpTo(ctx context.Context, conversationID string, maxID int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ? AND id <= ?`, conversationID, maxID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at = ? WHERE id = ?`, NowMS(), conversationID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ClearConversation deletes all messages (and image links) in a conversation,
 // keeping the conversation row itself. This is the group "清空对话" operation.
 func (s *Store) ClearConversation(ctx context.Context, conversationID string) (int64, error) {

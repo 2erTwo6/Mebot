@@ -271,8 +271,9 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 	case "status":
 		a.sendGroup(ctx, p.PeerID, a.statusText())
 	case "clear":
+		boundary, _ := a.store.MaxMessageID(ctx, conv.ID)
 		a.reply.SubmitControl(session.ID, conv.ID, p.PeerID, p.GroupName, func(cctx context.Context) error {
-			n, err := a.store.ClearConversation(cctx, conv.ID)
+			n, err := a.store.ClearConversationUpTo(cctx, conv.ID, boundary)
 			if err != nil {
 				return err
 			}
@@ -294,15 +295,12 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 		if title == "" {
 			title = "新对话"
 		}
-		a.agent.SubmitControl(session.ID, "", func(cctx context.Context) error {
-			c, err := a.store.CreatePrivateConversation(cctx, session.ID, title)
-			if err != nil {
-				a.sendPrivate(cctx, session.PeerID, "新建对话失败："+err.Error())
-				return err
-			}
-			a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已新建并切换到对话「%s」(#%s)。", title, shortID(c.ID)))
-			return nil
-		})
+		c, err := a.store.CreatePrivateConversation(ctx, session.ID, title)
+		if err != nil {
+			a.sendPrivate(ctx, session.PeerID, "新建对话失败："+err.Error())
+			return true
+		}
+		a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已新建并切换到对话「%s」(#%s)。", title, shortID(c.ID)))
 	case "list":
 		a.listConversations(ctx, session)
 	case "switch":
@@ -312,8 +310,9 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 			a.sendPrivate(ctx, session.PeerID, "当前没有对话。")
 			return true
 		}
+		boundary, _ := a.store.MaxMessageID(ctx, conv.ID)
 		a.agent.SubmitControl(session.ID, conv.ID, func(cctx context.Context) error {
-			n, err := a.store.ClearConversation(cctx, conv.ID)
+			n, err := a.store.ClearConversationUpTo(cctx, conv.ID, boundary)
 			if err != nil {
 				a.sendPrivate(cctx, session.PeerID, "清空失败："+err.Error())
 				return err
@@ -331,14 +330,11 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 			a.sendPrivate(ctx, session.PeerID, err.Error())
 			return true
 		}
-		a.agent.SubmitControl(session.ID, "", func(cctx context.Context) error {
-			if err := a.store.DeleteConversation(cctx, session.ID, target.ID); err != nil {
-				a.sendPrivate(cctx, session.PeerID, "删除失败："+err.Error())
-				return err
-			}
-			a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已删除对话「%s」。", target.Title))
-			return nil
-		})
+		if err := a.store.DeleteConversation(ctx, session.ID, target.ID); err != nil {
+			a.sendPrivate(ctx, session.PeerID, "删除失败："+err.Error())
+			return true
+		}
+		a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已删除对话「%s」。", target.Title))
 	case "cancel":
 		taskID := strings.TrimSpace(args)
 		if taskID == "" {
@@ -405,14 +401,11 @@ func (a *App) switchConversation(ctx context.Context, session *model.Session, ar
 		a.sendPrivate(ctx, session.PeerID, err.Error())
 		return
 	}
-	a.agent.SubmitControl(session.ID, "", func(cctx context.Context) error {
-		if err := a.store.SetActiveConversation(cctx, session.ID, target.ID); err != nil {
-			a.sendPrivate(cctx, session.PeerID, "切换失败："+err.Error())
-			return err
-		}
-		a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已切换到对话「%s」。", target.Title))
-		return nil
-	})
+	if err := a.store.SetActiveConversation(ctx, session.ID, target.ID); err != nil {
+		a.sendPrivate(ctx, session.PeerID, "切换失败："+err.Error())
+		return
+	}
+	a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已切换到对话「%s」。", target.Title))
 }
 
 func (a *App) findConversation(ctx context.Context, sessionID, ref string) (*model.Conversation, error) {

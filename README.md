@@ -170,6 +170,8 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 - `data/media/images/<年>/<月>/`：原图与 1568px 视觉副本。
 - `data/workspace/<task_id>/`：worker 工作区。
 
+`/clear` 只删除对话消息，不清理图片去重缓存与媒体文件。
+
 群会话由 partial unique index 强制唯一；私聊可以创建多个对话并用 `active_conversation_id` 切换。
 
 ### 图片去重

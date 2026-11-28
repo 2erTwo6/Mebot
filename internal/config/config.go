@@ -158,13 +158,12 @@ type ImageConfig struct {
 
 // CaptionConfig controls the VLM transcriber.
 type CaptionConfig struct {
-	Enabled             bool     `yaml:"enabled"`
-	Concurrency         int      `yaml:"concurrency"`
-	Retries             int      `yaml:"retries"`
-	Prompt              string   `yaml:"prompt"`
-	MaxImagesPerRequest int      `yaml:"max_images_per_request"`
-	Grace               Duration `yaml:"grace"`
-	VisionMaxEdge       int      `yaml:"vision_max_edge"`
+	Enabled             bool   `yaml:"enabled"`
+	Concurrency         int    `yaml:"concurrency"`
+	Retries             int    `yaml:"retries"`
+	Prompt              string `yaml:"prompt"`
+	MaxImagesPerRequest int    `yaml:"max_images_per_request"`
+	VisionMaxEdge       int    `yaml:"vision_max_edge"`
 }
 
 // DedupConfig controls perceptual hash matching.
@@ -337,7 +336,6 @@ func defaults() *Config {
 				Concurrency:         1,
 				Retries:             2,
 				MaxImagesPerRequest: 6,
-				Grace:               Duration(0),
 				VisionMaxEdge:       1568,
 				Prompt: "请用中文客观描述这张图片，供无法看到图片的聊天模型使用。" +
 					"保留图中可读的文字；说明主体、场景、动作和显著细节；不超过200字；" +

@@ -56,8 +56,8 @@ func (w *sessionWorker) handleUser(t turn) {
 	if text == "" {
 		text = "已收到，我正在处理。"
 	}
-	if ok, err := m.sendPrivateText(ctx, session, conv.ID, text, true); !ok {
-		m.log.Error("send frontdesk reply", "session", session.ID, "err", err)
+	if ok, err := m.sendPrivateText(ctx, session, conv.ID, text, true); !ok || err != nil {
+		m.log.Error("send frontdesk reply", "session", session.ID, "err", err, "sent", ok)
 	}
 }
 
@@ -115,8 +115,8 @@ func (w *sessionWorker) handleDelivery(_ turn) {
 		}
 		text = fallbackDelivery(tasks)
 	}
-	if ok, err := m.sendPrivateText(ctx, session, conv.ID, text, true); !ok {
-		m.log.Error("send delivery", "session", session.ID, "err", err)
+	if ok, err := m.sendPrivateText(ctx, session, conv.ID, text, true); !ok || err != nil {
+		m.log.Error("send delivery", "session", session.ID, "err", err, "sent", ok)
 		for _, t := range tasks {
 			_ = m.store.SetTaskDeliveryError(ctx, t.ID, "send failed: "+shortErr(err))
 		}

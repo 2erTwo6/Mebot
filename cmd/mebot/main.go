@@ -90,7 +90,11 @@ func main() {
 		defer close(appDone)
 		application.Run(ctx)
 	}()
-	go application.RunProactive(ctx)
+	proactiveDone := make(chan struct{})
+	go func() {
+		defer close(proactiveDone)
+		application.RunProactive(ctx)
+	}()
 
 	mux := http.NewServeMux()
 	mux.Handle(cfg.OneBot.Path, ob.Handler())
@@ -117,6 +121,11 @@ func main() {
 	case <-appDone:
 	case <-time.After(5 * time.Second):
 		log.Warn("event loop did not stop in time")
+	}
+	select {
+	case <-proactiveDone:
+	case <-time.After(5 * time.Second):
+		log.Warn("proactive loop did not stop in time")
 	}
 	application.Close()
 	_ = ob.Close()

@@ -357,6 +357,7 @@ func derefInt64(v *int64) int64 {
 // used, with a placeholder as the last resort.
 func BuildPrivate(system string, messages []model.Message, images map[string]model.ImageAsset, supportsVision bool, maxTokens int) []llm.Message {
 	out := []llm.Message{llm.SystemText(system)}
+	imagesUsed := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
 			out = append(out, llm.AssistantText(m.PlainText()))
@@ -374,7 +375,12 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 					text.WriteString(rendered)
 				}
 				if imageURL != "" {
-					parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: imageURL, Detail: "auto"}})
+					if imagesUsed >= 6 {
+						text.WriteString("[图片: 超出本次可查看数量]")
+					} else {
+						imagesUsed++
+						parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: imageURL, Detail: "auto"}})
+					}
 				}
 			case model.PartAt:
 				if p.Name != "" {

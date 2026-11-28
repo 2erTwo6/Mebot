@@ -85,7 +85,6 @@ image:
     concurrency: 1
     retries: 2
     max_images_per_request: 6
-    grace: 0s
     vision_max_edge: 1568
     # prompt: "请用中文客观描述这张图片……"
   dedup:

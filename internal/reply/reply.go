@@ -33,6 +33,7 @@ type Engine struct {
 
 	mu      sync.Mutex
 	workers map[string]*groupWorker
+	closed  bool
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -76,6 +77,9 @@ func (e *Engine) Start(parent context.Context) {
 
 // Close stops all per-group workers.
 func (e *Engine) Close() {
+	e.mu.Lock()
+	e.closed = true
+	e.mu.Unlock()
 	if e.cancel != nil {
 		e.cancel()
 	}
@@ -86,6 +90,9 @@ func (e *Engine) Close() {
 // goroutine and coalesces bursts in the group worker.
 func (e *Engine) Submit(t model.Trigger, groupID int64, groupName string) {
 	w := e.worker(t.SessionID, t.ConversationID, groupID, groupName)
+	if w == nil {
+		return
+	}
 	select {
 	case w.ch <- request{trigger: &t}:
 	default:
@@ -97,6 +104,9 @@ func (e *Engine) Submit(t model.Trigger, groupID int64, groupName string) {
 // /clear) behind any in-flight generation for this group.
 func (e *Engine) SubmitControl(sessionID, conversationID string, groupID int64, groupName string, fn func(context.Context) error) {
 	w := e.worker(sessionID, conversationID, groupID, groupName)
+	if w == nil {
+		return
+	}
 	select {
 	case w.ch <- request{control: fn}:
 	default:
@@ -107,6 +117,9 @@ func (e *Engine) SubmitControl(sessionID, conversationID string, groupID int64, 
 func (e *Engine) worker(sessionID, conversationID string, groupID int64, groupName string) *groupWorker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
 	if w, ok := e.workers[sessionID]; ok {
 		w.mu.Lock()
 		if conversationID != "" {

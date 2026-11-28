@@ -112,8 +112,16 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	if msgs[0].ID >= msgs[1].ID {
 		t.Fatal("messages not ascending")
 	}
-	n, err := st.ClearConversation(ctx, c.ID)
-	if err != nil || n != 2 {
+	n, err := st.ClearConversationUpTo(ctx, c.ID, msgs[0].ID)
+	if err != nil || n != 1 {
+		t.Fatalf("clear up to n=%d err=%v", n, err)
+	}
+	remaining, _ := st.ListMessagesUpTo(ctx, c.ID, max, 10)
+	if len(remaining) != 1 || remaining[0].ID != msgs[1].ID {
+		t.Fatalf("remaining = %#v", remaining)
+	}
+	n, err = st.ClearConversation(ctx, c.ID)
+	if err != nil || n != 1 {
 		t.Fatalf("clear n=%d err=%v", n, err)
 	}
 	msgs, _ = st.ListMessagesUpTo(ctx, c.ID, max, 10)
