@@ -133,3 +133,27 @@ func TestReasoningContentRoundTrip(t *testing.T) {
 		t.Fatal("reasoning_content was not echoed to the provider")
 	}
 }
+
+func TestRequestCarriesOnlyContext(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+	c := New(config.Endpoint{BaseURL: srv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
+	if _, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("hi")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "temperature", "top_p", "tool_choice"} {
+		if _, ok := body[key]; ok {
+			t.Fatalf("request must not carry %q: %#v", key, body)
+		}
+	}
+	if body["model"] != "m" {
+		t.Fatalf("model = %v", body["model"])
+	}
+	if _, ok := body["messages"]; !ok {
+		t.Fatalf("messages missing: %#v", body)
+	}
+}

@@ -88,14 +88,13 @@ type Response struct {
 	Model            string
 }
 
-// Request is a provider-neutral completion request.
+// Request is a provider-neutral completion request. Only the model, the
+// message context and tool definitions go on the wire: no temperature, token
+// caps or other sampling knobs.
 type Request struct {
-	Model       string
-	Messages    []Message
-	Temperature *float64
-	MaxTokens   int
-	Tools       []Tool
-	ToolChoice  any
+	Model    string
+	Messages []Message
+	Tools    []Tool
 }
 
 // Client talks to one OpenAI-compatible endpoint.
@@ -103,8 +102,6 @@ type Client struct {
 	baseURL        string
 	apiKey         string
 	model          string
-	maxTokens      int
-	temperature    float64
 	supportsVision bool
 	http           *http.Client
 	headers        map[string]string
@@ -129,8 +126,6 @@ func New(cfg config.Endpoint, log *slog.Logger) *Client {
 		baseURL:        base,
 		apiKey:         cfg.APIKey,
 		model:          cfg.Model,
-		maxTokens:      cfg.MaxTokens,
-		temperature:    cfg.Temperature,
 		supportsVision: cfg.SupportsVision,
 		http:           &http.Client{Timeout: timeout},
 		headers:        cfg.ExtraHeaders,
@@ -154,20 +149,10 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	if req.Model == "" {
 		req.Model = c.model
 	}
-	if req.MaxTokens == 0 {
-		req.MaxTokens = c.maxTokens
-	}
-	if req.Temperature == nil && c.temperature > 0 {
-		t := c.temperature
-		req.Temperature = &t
-	}
 	body := apiRequest{
-		Model:       req.Model,
-		Messages:    req.Messages,
-		Temperature: req.Temperature,
-		MaxTokens:   req.MaxTokens,
-		Tools:       req.Tools,
-		ToolChoice:  req.ToolChoice,
+		Model:    req.Model,
+		Messages: req.Messages,
+		Tools:    req.Tools,
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -199,12 +184,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 }
 
 type apiRequest struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	Temperature *float64  `json:"temperature,omitempty"`
-	MaxTokens   int       `json:"max_tokens,omitempty"`
-	Tools       []Tool    `json:"tools,omitempty"`
-	ToolChoice  any       `json:"tool_choice,omitempty"`
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+	Tools    []Tool    `json:"tools,omitempty"`
 }
 
 type apiResponse struct {

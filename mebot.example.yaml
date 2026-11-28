@@ -54,8 +54,6 @@ llm:
     model: "${LLM_MODEL}"
     supports_vision: true
     timeout: 120s
-    max_tokens: 800
-    temperature: 0.7
 
   # 默认不启用图片转述（group 模型自己看原图即可）。
   # 如果要启用：设置 image.caption.enabled: true，并补上下面这段：
@@ -64,8 +62,6 @@ llm:
   #   api_key: "sk-..."
   #   model: "your-vision-model"
   #   timeout: 180s
-  #   max_tokens: 400
-  #   temperature: 0.2
 
   private:
     # 不写 base_url/api_key 时继承 llm.group；这里只换模型。
@@ -73,11 +69,9 @@ llm:
       model: "${LLM_MODEL}"
       supports_vision: true   # 前台直接看原图；模型不支持视觉时设为 false
       timeout: 300s     # 前台单次 LLM 请求上限
-      max_tokens: 1500
     worker:
       model: "${LLM_MODEL}"
       timeout: none     # 后台 LLM 请求不设超时
-      max_tokens: 3000
 
 image:
   max_bytes: 20971520    # 20 MiB

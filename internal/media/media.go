@@ -491,7 +491,6 @@ func (p *Pipeline) processCaption(id string) {
 		Messages: []llm.Message{
 			llm.UserWithImages(p.captionPrompt(), []string{llm.DataURL(mime, data)}),
 		},
-		MaxTokens: 400,
 	})
 	if err != nil {
 		if attempts <= p.cfg.Caption.Retries {

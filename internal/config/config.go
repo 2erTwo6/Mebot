@@ -149,8 +149,6 @@ type Endpoint struct {
 	Model          string            `yaml:"model"`
 	SupportsVision bool              `yaml:"supports_vision"`
 	Timeout        Duration          `yaml:"timeout"`
-	MaxTokens      int               `yaml:"max_tokens"`
-	Temperature    float64           `yaml:"temperature"`
 	ExtraHeaders   map[string]string `yaml:"extra_headers"`
 }
 
@@ -291,12 +289,6 @@ func inheritEndpoint(dst *Endpoint, src Endpoint) {
 	if dst.Timeout == 0 {
 		dst.Timeout = src.Timeout
 	}
-	if dst.MaxTokens == 0 {
-		dst.MaxTokens = src.MaxTokens
-	}
-	if dst.Temperature == 0 {
-		dst.Temperature = src.Temperature
-	}
 	if dst.ExtraHeaders == nil {
 		dst.ExtraHeaders = src.ExtraHeaders
 	}
@@ -337,11 +329,11 @@ func defaults() *Config {
 			},
 		},
 		LLM: LLMConfig{
-			Group: Endpoint{Timeout: Duration(120 * time.Second), MaxTokens: 800, Temperature: 0.7},
-			VLM:   Endpoint{Timeout: Duration(180 * time.Second), MaxTokens: 400, Temperature: 0.2},
+			Group: Endpoint{Timeout: Duration(120 * time.Second)},
+			VLM:   Endpoint{Timeout: Duration(180 * time.Second)},
 			Private: PrivateLLM{
-				Orchestrator: Endpoint{Timeout: Duration(300 * time.Second), MaxTokens: 1500, Temperature: 0.5},
-				Worker:       Endpoint{Timeout: Duration(-1), MaxTokens: 3000, Temperature: 0.3},
+				Orchestrator: Endpoint{Timeout: Duration(300 * time.Second)},
+				Worker:       Endpoint{Timeout: Duration(-1)},
 			},
 		},
 		Image: ImageConfig{
