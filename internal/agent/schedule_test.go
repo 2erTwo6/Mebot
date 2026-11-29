@@ -121,7 +121,7 @@ func TestSchedulerDispatchesAndDelaysReport(t *testing.T) {
 				system.WriteString(contentString(m.Content))
 			}
 		}
-		if strings.Contains(system.String(), "执行 agent") {
+		if strings.Contains(system.String(), workerSystemPrompt) {
 			writeJSON(w, `{"choices":[{"message":{"content":"定时任务执行完毕"},"finish_reason":"stop"}]}`)
 			return
 		}

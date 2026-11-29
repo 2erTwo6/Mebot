@@ -59,7 +59,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 
 私聊还会把每一轮前台回复的思维内容写进 `messages.reasoning`，之后每一轮请求都把历史里 assistant 的 `reasoning_content` 一起带上（群聊不存也不回传）。历史不做 token 裁剪，也不会按 100 条截断；上下文有多长就发多长。
 
-worker 系统提示要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
+worker 追加提示词要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
 补进通知里。
 
 ## 四条流程
@@ -93,7 +93,7 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 
 1. 前台调 `dispatch(title, prompt)`。
 2. Manager 检查槽位，写 `tasks`（running），启动 goroutine。
-3. worker 上下文只有「系统提示 + 任务提示词」，工具循环不限轮数（`agent.max_steps: 0`），只受任务超时约束。
+3. worker 上下文只有「固定系统提示 + 任务提示词 + 追加提示词」，后两者是连续两条 user 消息；工具循环不限轮数（`agent.max_steps: 0`），只受任务超时约束。
 4. 结束时写 `result` / `error` / `artifacts` / transcript，槽位释放。
 5. 给前台发 `[系统通知] [任务结束] ...`，前台决定回复或 `send_file`。
 
@@ -122,7 +122,7 @@ worker 系统提示要求最终报告给出产物绝对路径；运行结束后 
 ## 提示词
 
 - 前台：岗位说明 + 派活提示词模板（软约束）+ 运行中任务/待回答询问摘要 + 当前时间。前台无权质疑 worker 返回的信息真假，也不自行辟谣；需要核实时派新任务查证。
-- 后台：工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、恢复与报告要求、任务标题。
+- 后台：系统提示固定为 `You are a helpful software engineer assistant.`；追加提示词作为第二条 user 消息注入，默认包含工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、报告要求、代理提示和任务标题，可用 `agent.append_prompt` 覆盖（`%s` 依次是工作目录、工具清单、任务标题）。
 - 群聊：开启联网时在系统提示末尾追加联网工具说明；群聊最多 4 轮工具调用，之后强制直接回答，工具轨迹不入库。
 - 通知：`[任务结束]`、`[任务询问]`、`[任务已撤回]` 三种，作为 user 消息追加在历史之后。
 

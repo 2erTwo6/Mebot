@@ -100,6 +100,12 @@ web_search:
 
 agent:
   workspace: ./data/workspace
+  # worker 的追加提示词：每次派活时作为第二条 user 消息注入，包在
+  # <system-reminder><user-global-instructions> 里。留空/不写使用内置默认值
+  # （工作目录、工具清单、报告要求、代理提示、任务标题）。
+  # 支持三个 %s 占位符，依次填：工作目录、工具清单、任务标题。
+  # 例如想加一条全局要求：
+  # append_prompt: "你是 Mebot 的执行 agent。\n工作目录：%s\n可用工具：\n%s\n- 不要修改仓库里的 go.mod。\n任务标题：%s"
   # 交付文件的共享目录：Mebot 把文件复制到这里，再让 SnowLuma 从挂载点读取。
   # 需要在 SnowLuma 的 docker-compose 里把 ./data/outbox 挂到 outbox_mount。
   outbox: ./data/outbox

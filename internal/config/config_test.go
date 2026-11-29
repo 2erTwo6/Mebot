@@ -191,3 +191,28 @@ web_search:
 		t.Fatal("expected missing api key error")
 	}
 }
+
+func TestAppendPromptDefaultAndOverride(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	cfg, err := Parse([]byte(minimalYAML), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.AppendPrompt != DefaultAppendPrompt {
+		t.Fatalf("append prompt = %q, want default", cfg.Agent.AppendPrompt)
+	}
+	if !strings.Contains(DefaultAppendPrompt, "%s") {
+		t.Fatal("default append prompt must document the placeholder syntax")
+	}
+
+	overridden := strings.Replace(minimalYAML, "agent:\n  workspace: ./ws",
+		"agent:\n  workspace: ./ws\n  append_prompt: \"你好\"", 1)
+	cfg, err = Parse([]byte(overridden), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.AppendPrompt != "你好" {
+		t.Fatalf("append prompt = %q, want 你好", cfg.Agent.AppendPrompt)
+	}
+}

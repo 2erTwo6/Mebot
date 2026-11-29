@@ -178,11 +178,30 @@ type DedupConfig struct {
 	Candidates    int      `yaml:"candidates"`
 }
 
+// DefaultAppendPrompt is the built-in worker append prompt. It is injected as
+// the task's second user message, wrapped in <user-global-instructions>. The
+// %s placeholders are filled, in order, with the task workspace, the tool list
+// and the task title.
+const DefaultAppendPrompt = `你是 Mebot 的执行 agent，在一个独立的工作目录里完成用户交给前台的任务。你不直接和用户聊天。
+工作目录：%s
+可用工具：
+%s
+规则：
+- 修改文件时优先在任务工作目录内进行；需要读取工作目录外的文件可以直接读。
+- 需要用户拿主意时用 ask，不要猜测；不要为了确认而频繁提问。
+- 完成后用中文报告：做了什么、关键结果、失败或未完成的部分、产物绝对路径列表。
+- 需要从国际互联网拉取资源时，可尝试在本机的7890/7897端口上查找可用的代理或走镜像源。
+任务标题：%s`
+
 // AgentConfig controls the private frontdesk/worker runtime.
 type AgentConfig struct {
 	Workspace   string `yaml:"workspace"`
 	Outbox      string `yaml:"outbox"`
 	OutboxMount string `yaml:"outbox_mount"`
+	// AppendPrompt is appended to every worker task as a second user message
+	// inside a <system-reminder><user-global-instructions> envelope. Empty
+	// means DefaultAppendPrompt.
+	AppendPrompt string `yaml:"append_prompt"`
 	// MaxParallelTasks is also the number of worker slots; dispatch fails
 	// while all of them are busy.
 	MaxParallelTasks int      `yaml:"max_parallel_tasks"`
@@ -376,6 +395,7 @@ func defaults() *Config {
 		},
 		Agent: AgentConfig{
 			Workspace:        "./data/workspace",
+			AppendPrompt:     DefaultAppendPrompt,
 			Outbox:           "./data/outbox",
 			OutboxMount:      "/outbox",
 			MaxParallelTasks: 5,

@@ -93,7 +93,7 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 		}
 		sys := system.String()
 		switch {
-		case strings.Contains(sys, "执行 agent"):
+		case strings.Contains(sys, workerSystemPrompt):
 			mu.Lock()
 			workerRequests = append(workerRequests, all.String())
 			mu.Unlock()

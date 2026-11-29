@@ -179,6 +179,8 @@ go build -o bin/mebot ./cmd/mebot
 
    开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
+   worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（追加提示词，包在 `<system-reminder><user-global-instructions>` 里，内容由 `agent.append_prompt` 配置，默认说明工作目录、工具清单、报告要求和任务标题）。
+
 任务状态只有三种：`running`（运行中）、`finished`（结束，成功或失败）、`revoked`（已撤回）。
 
 #### 定时任务
@@ -302,7 +304,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
 | `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |
-| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox 与文件大小上限 |
+| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、文件大小上限与 worker 追加提示词 `append_prompt` |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
 

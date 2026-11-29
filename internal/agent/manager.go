@@ -231,10 +231,7 @@ func (m *Manager) execute(tr *taskRun) {
 	runID := uuid.NewString()
 	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS())
 
-	messages := []llm.Message{
-		llm.SystemText(m.workerSystem(tr.workspace, tr.task.Title)),
-		llm.UserText(tr.task.Instructions),
-	}
+	messages := m.workerMessages(tr.workspace, tr.task.Title, tr.task.Instructions)
 	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps, true)
 	status := model.TaskFinished
 	errText := ""
@@ -361,10 +358,7 @@ func (m *Manager) RevokeTask(ctx context.Context, sessionID, taskID string) erro
 		_ = json.Unmarshal([]byte(transcript), &messages)
 	}
 	if len(messages) == 0 {
-		messages = []llm.Message{
-			llm.SystemText(m.workerSystem(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title)),
-			llm.UserText(task.Instructions),
-		}
+		messages = m.workerMessages(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title, task.Instructions)
 	}
 	restore := &taskRun{
 		task:      task,
