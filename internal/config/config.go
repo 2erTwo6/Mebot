@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,6 +66,7 @@ type Config struct {
 	Image     ImageConfig     `yaml:"image"`
 	Agent     AgentConfig     `yaml:"agent"`
 	WebSearch WebSearchConfig `yaml:"web_search"`
+	Webhook   WebhookConfig   `yaml:"webhook"`
 	Log       LogConfig       `yaml:"log"`
 
 	Loc        *time.Location `yaml:"-"`
@@ -243,6 +246,14 @@ type WebSearchConfig struct {
 	SearchDepth string   `yaml:"search_depth"`
 }
 
+// WebhookConfig controls the incoming-only HTTP webhook. The token is
+// generated into the YAML file on first load when it is empty.
+type WebhookConfig struct {
+	Listen string `yaml:"listen"`
+	Path   string `yaml:"path"`
+	Token  string `yaml:"token"`
+}
+
 // LogConfig controls slog output.
 type LogConfig struct {
 	Level  string `yaml:"level"`
@@ -266,6 +277,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.ConfigPath = abs
+	if err := cfg.ensureWebhookToken(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -401,6 +415,10 @@ func defaults() *Config {
 				Window:        Duration(30 * 24 * time.Hour),
 				Candidates:    5000,
 			},
+		},
+		Webhook: WebhookConfig{
+			Listen: "0.0.0.0:6285",
+			Path:   "/webhook",
 		},
 		WebSearch: WebSearchConfig{
 			Enabled:     false,
@@ -568,11 +586,136 @@ func (c *Config) Validate() error {
 	if c.WebSearch.Enabled && strings.TrimSpace(c.WebSearch.APIKey) == "" {
 		return fmt.Errorf("web_search.api_key is required when web_search.enabled is true")
 	}
+	if strings.TrimSpace(c.Webhook.Listen) == "" {
+		c.Webhook.Listen = "0.0.0.0:6285"
+	}
+	if strings.TrimSpace(c.Webhook.Path) == "" {
+		c.Webhook.Path = "/webhook"
+	}
+	if !strings.HasPrefix(c.Webhook.Path, "/") {
+		return fmt.Errorf("webhook.path must start with /")
+	}
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
 	if c.Log.Format == "" {
 		c.Log.Format = "text"
+	}
+	return nil
+}
+
+// ensureWebhookToken generates an incoming webhook token on first load and
+// writes it back to the YAML config. Parse deliberately does not write files;
+// only Load, which knows the original config path, performs this migration.
+func (c *Config) ensureWebhookToken() error {
+	if strings.TrimSpace(c.Webhook.Token) != "" {
+		return nil
+	}
+	token, err := generateWebhookToken()
+	if err != nil {
+		return fmt.Errorf("generate webhook token: %w", err)
+	}
+	if err := persistWebhookToken(c.ConfigPath, token); err != nil {
+		return fmt.Errorf("persist webhook token: %w", err)
+	}
+	c.Webhook.Token = token
+	return nil
+}
+
+func generateWebhookToken() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// persistWebhookToken edits the YAML node tree rather than marshaling the
+// parsed Config, so comments, ordering and ${ENV} references in the original
+// file are preserved.
+func persistWebhookToken(path, token string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return fmt.Errorf("config root must be a YAML mapping")
+	}
+	root := doc.Content[0]
+	webhook := yamlMappingValue(root, "webhook")
+	if webhook == nil {
+		webhook = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "webhook"},
+			webhook)
+	} else if webhook.Kind == yaml.ScalarNode && webhook.Tag == "!!null" {
+		webhook.Kind = yaml.MappingNode
+		webhook.Tag = "!!map"
+		webhook.Value = ""
+		webhook.Content = nil
+	}
+	if webhook.Kind != yaml.MappingNode {
+		return fmt.Errorf("webhook must be a YAML mapping")
+	}
+	tokenNode := yamlMappingValue(webhook, "token")
+	if tokenNode == nil {
+		tokenNode = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str"}
+		webhook.Content = append(webhook.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "token"},
+			tokenNode)
+	}
+	tokenNode.Kind = yaml.ScalarNode
+	tokenNode.Tag = "!!str"
+	tokenNode.Value = token
+	tokenNode.Content = nil
+
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		_ = enc.Close()
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(out.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func yamlMappingValue(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
 	}
 	return nil
 }

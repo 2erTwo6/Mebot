@@ -120,11 +120,27 @@ func main() {
 		}
 	}()
 
+	webhookMux := http.NewServeMux()
+	webhookMux.Handle(cfg.Webhook.Path, application.WebhookHandler())
+	webhookSrv := &http.Server{
+		Addr:              cfg.Webhook.Listen,
+		Handler:           webhookMux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		log.Info("webhook listening", "addr", cfg.Webhook.Listen, "path", cfg.Webhook.Path)
+		if err := webhookSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("webhook server failed", "err", err)
+			stop()
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	_ = webhookSrv.Shutdown(shutdownCtx)
 	select {
 	case <-appDone:
 	case <-time.After(5 * time.Second):

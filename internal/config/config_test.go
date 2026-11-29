@@ -236,3 +236,60 @@ func TestDefaultMaxFileBytes(t *testing.T) {
 		t.Fatalf("max_download_bytes = %d, want 20 MiB", cfg.Agent.MaxDownloadBytes)
 	}
 }
+
+func TestLoadGeneratesAndPersistsWebhookToken(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Webhook.Token) != 64 {
+		t.Fatalf("webhook token = %q, want 64 hex characters", cfg.Webhook.Token)
+	}
+	if cfg.Webhook.Listen != "0.0.0.0:6285" || cfg.Webhook.Path != "/webhook" {
+		t.Fatalf("webhook defaults = %#v", cfg.Webhook)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "token: "+cfg.Webhook.Token) {
+		t.Fatalf("generated token was not written to config:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "${TEST_ONEBOT_TOKEN}") {
+		t.Fatal("token persistence should not expand or rewrite existing ${ENV} values")
+	}
+
+	again, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Webhook.Token != cfg.Webhook.Token {
+		t.Fatalf("token changed between loads: %q != %q", again.Webhook.Token, cfg.Webhook.Token)
+	}
+}
+
+func TestLoadKeepsConfiguredWebhookToken(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	body := minimalYAML + "\nwebhook:\n  token: explicitly-configured\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhook.Token != "explicitly-configured" {
+		t.Fatalf("webhook token = %q", cfg.Webhook.Token)
+	}
+}

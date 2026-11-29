@@ -15,6 +15,14 @@ onebot:
   access_token: "${ONEBOT_TOKEN}"
   read_limit: 33554432
 
+webhook:
+  # 仅接收（incoming）的 HTTP Webhook。启动后监听 6285；请求会向指定
+  # 会话追加一条 “[webhook触发] ...” 的 user 消息并触发 LLM 回复。
+  listen: "0.0.0.0:6285"
+  path: "/webhook"
+  # token 留空时，首次启动会自动生成并写回本配置文件；之后保持不变。
+  token: ""
+
 groups:
   allow: [123456789]     # 允许处理的群号；建议先只填测试群
   allow_all: false

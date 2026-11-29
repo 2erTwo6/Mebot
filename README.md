@@ -10,6 +10,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务、定时任务和交付；worker 在独立上下文执行并可在需要时反问。
 - 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
 - 可选 Tavily 联网搜索：后台 worker 和群聊可调用 `web_search` / `web_extract`；前台不直接联网，只能派活。
+- 仅接收（incoming）Webhook：默认监听 `6285`，鉴权后向指定会话注入 user 消息并拉起 LLM 回复。
 
 ---
 
@@ -124,6 +125,25 @@ go build -o bin/mebot ./cmd/mebot
 ```
 
 健康检查：`curl http://127.0.0.1:6700/healthz`。
+
+### 5. Incoming Webhook（可选）
+
+Mebot 默认在 `0.0.0.0:6285` 暴露一个仅接收请求的 Webhook（配置项 `webhook.listen/path`）。第一次启动时会自动生成 `webhook.token` 并写回 `mebot.yaml`；之后该 token 保持不变。请求通过鉴权后，Mebot 会向 `session_id` 指定的现有会话追加一条 `[webhook触发] <prompt>` 的 user 消息，并立即触发该会话的 LLM 回复：
+
+```bash
+curl -X POST http://127.0.0.1:6285/webhook \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "session_id": "qq:private:10001",
+    "prompt": "提醒我明早九点开会",
+    "token": "<mebot.yaml 里的 webhook.token>"
+  }'
+```
+
+- `session_id`：必须是已经存在的会话。私聊为 `qq:private:<owner_qq>`；群聊可用群里的 `/sid` 命令查看。
+- `token` 也可以放在 `Authorization: Bearer <token>` 或 `X-Webhook-Token` 请求头中。
+- 成功返回 `202 Accepted`；鉴权失败返回 `401`，会话不存在返回 `404`，私聊正在生成时返回 `409`。
+- 该功能只有 incoming，不会向请求方回调或推送 LLM 回复；回复仍按原会话发送到 QQ（并写入会话历史）。
 
 ---
 
@@ -299,6 +319,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | 配置 | 说明 |
 |---|---|
 | `owner_qq` | 私聊唯一允许的 QQ，也是群命令管理员 |
+| `webhook.*` | 仅接收 Webhook 的监听地址/路径/鉴权 token；token 留空时首次启动自动生成并写回配置 |
 | `bot_name` | 机器人名字，写入群聊系统提示 |
 | `persona` | 追加到群聊和私聊前台系统提示末尾的人设/口吻文本；留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
