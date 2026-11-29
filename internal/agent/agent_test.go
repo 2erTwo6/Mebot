@@ -294,6 +294,9 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 	}
 	for _, want := range []string{
 		"传话筒",
+		"用户是这台机器的管理员",
+		"Mebot 自己的配置文件、数据库、源码和 data 目录都属于用户",
+		"不要以“内部数据/隐私/系统限制”等理由拒绝",
 		"可以为了表达清楚重新组织措辞",
 		"不得新增、删去、曲解或扩大用户的信息",
 		"除非用户明确要求，不要逐字照搬",
@@ -306,7 +309,7 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 			t.Fatalf("frontdesk system missing %q: %q", want, system)
 		}
 	}
-	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…"} {
+	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…", "不要试图读取 Mebot 的数据库"} {
 		if strings.Contains(system, unwanted) {
 			t.Fatalf("frontdesk system should not contain planning template %q: %q", unwanted, system)
 		}
