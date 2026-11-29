@@ -12,6 +12,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/config"
 	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
+	"github.com/2erTwo6/mebot/internal/store"
 )
 
 func TestChooseDelivery(t *testing.T) {
@@ -63,13 +64,22 @@ func TestDeliveryTimeout(t *testing.T) {
 func newFileSender(t *testing.T) (*Manager, *fakeSender, *model.Session) {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := &config.Config{Agent: config.AgentConfig{
+	cfg := &config.Config{BotName: "Mebot", Agent: config.AgentConfig{
 		Outbox:       filepath.Join(dir, "outbox"),
 		OutboxMount:  "/outbox",
 		MaxFileBytes: config.DefaultMaxFileBytes,
 	}}
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	session, err := st.EnsureSession(context.Background(), model.ChatPrivate, 42, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
 	fs := &fakeSender{ch: make(chan sentMsg, 8)}
-	return &Manager{cfg: cfg, api: fs}, fs, &model.Session{PeerID: 42}
+	return &Manager{store: st, cfg: cfg, api: fs}, fs, session
 }
 
 func writeSizedFile(t *testing.T, dir, name string, size int64) string {
@@ -111,7 +121,7 @@ func TestSendFileRoutesByType(t *testing.T) {
 			fs.files = nil
 			fs.mu.Unlock()
 
-			got, err := m.sendFile(context.Background(), session, tc.file, "", tc.channel)
+			got, err := m.sendFile(context.Background(), session, tc.file, "", tc.channel, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,7 +159,7 @@ func TestSendFileFallsBackToFileChannel(t *testing.T) {
 	m, fs, session := newFileSender(t)
 	fs.mediaErr = errors.New("image upload rejected")
 
-	got, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "")
+	got, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +176,7 @@ func TestSendFileFallsBackToFileChannel(t *testing.T) {
 
 func TestSendFileRejectsUnknownChannel(t *testing.T) {
 	m, _, session := newFileSender(t)
-	_, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "video")
+	_, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "video", "")
 	if err == nil || !strings.Contains(err.Error(), "auto") {
 		t.Fatalf("err = %v", err)
 	}
@@ -175,7 +185,7 @@ func TestSendFileRejectsUnknownChannel(t *testing.T) {
 func TestSendFileRejectsOversizedFile(t *testing.T) {
 	m, _, session := newFileSender(t)
 	m.cfg.Agent.MaxFileBytes = 8
-	_, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "big.bin", 16), "", "")
+	_, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "big.bin", 16), "", "", "")
 	if err == nil || !strings.Contains(err.Error(), "文件过大") {
 		t.Fatalf("err = %v", err)
 	}
@@ -187,4 +197,88 @@ func mediaTypes(segments []onebot.Segment) []string {
 		types = append(types, s.Type)
 	}
 	return types
+}
+
+func lastAssistantText(t *testing.T, st *store.Store, sessionID string) (string, bool) {
+	t.Helper()
+	maxID, err := st.MaxMessageID(context.Background(), sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessagesUpTo(context.Background(), sessionID, maxID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			return msgs[i].PlainText(), true
+		}
+	}
+	return "", false
+}
+
+func TestSendFileCaptionRidesWithImage(t *testing.T) {
+	m, fs, session := newFileSender(t)
+	got, err := m.sendFile(context.Background(), session,
+		writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "看这张图")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "文字随消息发出") {
+		t.Fatalf("result = %q", got)
+	}
+	fs.mu.Lock()
+	var sent []onebot.Segment
+	if n := len(fs.sent); n > 0 {
+		sent = fs.sent[n-1]
+	}
+	fs.mu.Unlock()
+	if len(sent) != 2 || sent[0].Type != "text" || sent[1].Type != "image" {
+		t.Fatalf("segments = %#v", sent)
+	}
+	if v, _ := sent[0].Data["text"].(string); v != "看这张图" {
+		t.Fatalf("caption segment = %#v", sent[0])
+	}
+	text, ok := lastAssistantText(t, m.store, session.ID)
+	if !ok || text != "看这张图" {
+		t.Fatalf("persisted caption = %q ok=%v", text, ok)
+	}
+}
+
+func TestSendFileCaptionDroppedOnFileChannel(t *testing.T) {
+	m, fs, session := newFileSender(t)
+	got, err := m.sendFile(context.Background(), session,
+		writeSizedFile(t, t.TempDir(), "a.zip", 4), "", "", "看这个")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "文字未发出") {
+		t.Fatalf("result = %q", got)
+	}
+	fs.mu.Lock()
+	files := append([]string(nil), fs.files...)
+	sent := len(fs.sent)
+	fs.mu.Unlock()
+	if len(files) != 1 || sent != 0 {
+		t.Fatalf("files=%v sent=%d", files, sent)
+	}
+	if text, ok := lastAssistantText(t, m.store, session.ID); ok {
+		t.Fatalf("caption must not be persisted when not sent: %q", text)
+	}
+}
+
+func TestSendFileCaptionDroppedOnFallback(t *testing.T) {
+	m, fs, session := newFileSender(t)
+	fs.mediaErr = errors.New("image upload rejected")
+	got, err := m.sendFile(context.Background(), session,
+		writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "看这张图")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "附带的文字没有发出") {
+		t.Fatalf("result = %q", got)
+	}
+	if text, ok := lastAssistantText(t, m.store, session.ID); ok {
+		t.Fatalf("caption must not be persisted on fallback: %q", text)
+	}
 }

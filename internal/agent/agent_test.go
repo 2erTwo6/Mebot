@@ -30,6 +30,7 @@ type fakeSender struct {
 	msgs     []sentMsg
 	files    []string
 	media    []onebot.Segment
+	sent     [][]onebot.Segment
 	mediaErr error
 	ch       chan sentMsg
 }
@@ -49,6 +50,7 @@ func (f *fakeSender) SendPrivate(_ context.Context, userID int64, message []oneb
 	m := sentMsg{userID: userID, text: b.String()}
 	f.mu.Lock()
 	f.msgs = append(f.msgs, m)
+	f.sent = append(f.sent, append([]onebot.Segment(nil), message...))
 	if hasMedia {
 		f.media = append(f.media, message...)
 	}

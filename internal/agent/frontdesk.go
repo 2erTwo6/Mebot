@@ -24,7 +24,7 @@ func (m *Manager) frontdeskSystem() string {
 - 后台任务异步执行；任务结束、任务提问、撤回完成都会以「[系统通知]」的形式发给你。
 - 你无权质疑后台 worker 返回的信息真假，也没有独立核实能力。即使 worker 的结论看起来离谱，也不要自行辟谣、反驳、判定为“假的/谣言/不可信”，不要加“请谨慎看待”之类的判断；你的职责是转述 worker 的报告和它给出的依据。worker 明确标注不确定或失败时，照原话转述。
 - 用户要求核实或辟谣时，派新的后台任务去查证，再把 worker 的查证结果转述给用户；不要自己下结论。
-- 交付产品用 send_file（会把文件复制到共享目录再发送）。图片默认走图片消息，视频不超过 100MB 走视频消息，其他类型和超过 100MB 的视频自动走文件消息。图片走哪条通道由你决定，默认图片通道：只有用户明确要原图/原始画质，或图片格式不适合发图片消息时，才传 channel=file 强制走文件通道；视频不用你判断大小。
+- 交付产品用 send_file（会把文件复制到共享目录再发送）。图片默认走图片消息，视频不超过 100MB 走视频消息，其他类型和超过 100MB 的视频自动走文件消息。图片走哪条通道由你决定，默认图片通道：只有用户明确要原图/原始画质，或图片格式不适合发图片消息时，才传 channel=file 强制走文件通道；视频不用你判断大小。图片或视频要和一句话一起发时，把这句话放进 send_file 的 text，图文会作为一条消息发出；这时不要再单独回复同一句话。
 - 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把路径写进 dispatch 的任务提示词，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
@@ -185,11 +185,12 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 			Path    string `json:"path"`
 			Name    string `json:"name"`
 			Channel string `json:"channel"`
+			Text    string `json:"text"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", err
 		}
-		return m.sendFile(ctx, session, args.Path, args.Name, args.Channel)
+		return m.sendFile(ctx, session, args.Path, args.Name, args.Channel, args.Text)
 	case "dispatch":
 		var args struct {
 			Title  string `json:"title"`
@@ -308,7 +309,7 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 	return []llm.Tool{
 
-		llm.NewTool("send_file", "把一个文件交付给用户。默认按类型选通道：图片走图片消息，视频（不超过 100MB）走视频消息，其余类型和超过 100MB 的视频走文件消息；图片需要交付原始文件时用 channel=file。",
+		llm.NewTool("send_file", "把一个文件交付给用户。默认按类型选通道：图片走图片消息，视频（不超过 100MB）走视频消息，其余类型和超过 100MB 的视频走文件消息；图片需要交付原始文件时用 channel=file。图片/视频可以用 text 附带一句话，图文作为一条消息发出并入库；文件通道无法附带文字。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -318,6 +319,10 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 						"type":        "string",
 						"enum":        []string{"auto", "file"},
 						"description": "auto（默认）按类型自动选通道；file 强制走文件通道（图片要交付原始文件时使用，视频超过 100MB 本来就只能是文件）",
+					},
+					"text": map[string]any{
+						"type":        "string",
+						"description": "可选，随图片/视频一起发出的文字；会拼在同一条消息里并和图片一起入库。文件通道会忽略它",
 					},
 				},
 				"required": []string{"path"},
@@ -401,10 +406,13 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 // sendFile copies a file into the shared outbox and delivers it through the
 // channel picked for its type: images as image messages, small videos as video
 // messages, and everything else (including videos over 100MB) as file uploads.
-func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, name, channel string) (string, error) {
+// text, when set, rides along with an image/video and is stored as an assistant
+// message so the next turn knows what was said.
+func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, name, channel, text string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path is required")
 	}
+	text = strings.TrimSpace(text)
 	channel = strings.ToLower(strings.TrimSpace(channel))
 	if channel == "" {
 		channel = "auto"
@@ -453,8 +461,12 @@ func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, na
 		if decision == channelVideo {
 			label = "视频"
 		}
-		mediaErr := m.deliverMedia(ctx, session, decision, containerPath, size)
+		mediaErr := m.deliverMedia(ctx, session, decision, containerPath, size, text)
 		if mediaErr == nil {
+			m.persistOutboundCaption(ctx, session, text)
+			if text != "" {
+				return fmt.Sprintf("已按%s消息发送 %s（%s），文字随消息发出。", label, name, sizeLabel), nil
+			}
 			return fmt.Sprintf("已按%s消息发送 %s（%s）。", label, name, sizeLabel), nil
 		}
 		if ctx.Err() != nil {
@@ -463,30 +475,63 @@ func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, na
 		if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
 			return "", fmt.Errorf("%s消息发送失败（%v），回退文件通道也失败：%w", label, mediaErr, err)
 		}
+		if text != "" {
+			return fmt.Sprintf("%s消息发送失败（%v），已回退为文件发送 %s（%s）；附带的文字没有发出，请单独回复。", label, mediaErr, name, sizeLabel), nil
+		}
 		return fmt.Sprintf("%s消息发送失败（%v），已回退为文件发送 %s（%s）。", label, mediaErr, name, sizeLabel), nil
 	}
 	if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
 		return "", err
 	}
-	if classifyDelivery(abs) == channelVideo && size > maxVideoMessageBytes {
-		return fmt.Sprintf("视频超过 100MB，已按文件发送 %s（%s）。", name, sizeLabel), nil
+	note := ""
+	if text != "" {
+		note = "；文件通道不能附带文字，文字未发出，请单独回复"
 	}
-	return fmt.Sprintf("已发送文件 %s（%s）。", name, sizeLabel), nil
+	if classifyDelivery(abs) == channelVideo && size > maxVideoMessageBytes {
+		return fmt.Sprintf("视频超过 100MB，已按文件发送 %s（%s）%s。", name, sizeLabel, note), nil
+	}
+	return fmt.Sprintf("已发送文件 %s（%s）%s。", name, sizeLabel, note), nil
+}
+
+// persistOutboundCaption keeps a caption sent with an image/video in the
+// conversation, so the next turn sees what the bot said. The delivery itself
+// is already recorded in the tool trace.
+func (m *Manager) persistOutboundCaption(ctx context.Context, session *model.Session, text string) {
+	if text == "" || session == nil || session.ID == "" || m.store == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+	msg := &model.Message{
+		SessionID:  session.ID,
+		Role:       "assistant",
+		SenderName: m.cfg.BotName,
+		Parts:      []model.Part{{Type: model.PartText, Text: text}},
+		EventTime:  now,
+		CreatedAt:  now,
+	}
+	if _, _, err := m.store.InsertMessageWithImages(ctx, msg, nil); err != nil && m.log != nil {
+		m.log.Error("persist outbound caption", "session", session.ID, "err", err)
+	}
 }
 
 // deliverMedia sends one image or video segment; the protocol side uploads the
 // file itself, so the budget scales with the file size.
-func (m *Manager) deliverMedia(ctx context.Context, session *model.Session, kind deliveryChannel, containerPath string, size int64) error {
+func (m *Manager) deliverMedia(ctx context.Context, session *model.Session, kind deliveryChannel, containerPath string, size int64, text string) error {
 	segmentType := "image"
 	if kind == channelVideo {
 		segmentType = "video"
 	}
-	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout(size))
-	defer cancel()
-	_, err := m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{{
+	segments := make([]onebot.Segment, 0, 2)
+	if text != "" {
+		segments = append(segments, onebot.Text(text))
+	}
+	segments = append(segments, onebot.Segment{
 		Type: segmentType,
 		Data: map[string]any{"file": "file://" + containerPath},
-	}})
+	})
+	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout(size))
+	defer cancel()
+	_, err := m.api.SendPrivate(ctx, session.PeerID, segments)
 	return err
 }
 

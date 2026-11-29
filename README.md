@@ -209,6 +209,7 @@ go build -o bin/mebot ./cmd/mebot
   - 图片（png/jpg/jpeg/gif/webp/bmp）默认发图片消息（`image` 段），聊天里直接显示；这是软约束，前台判断用户要原图/原始画质或格式不合适时可以传 `channel=file` 强制走文件通道。
   - 视频（mp4/m4v/mov）不超过 100 MiB 发视频消息（`video` 段）；超过 100 MiB 是硬约束，一律走文件通道。
   - 其他类型走 `upload_private_file`，以 `file://<outbox_mount>/<name>` 发给 SnowLuma。
+  - 图片/视频可以用 `text` 参数附带一句话，图文/视频+文字作为**一条**消息发出；这句话会作为 assistant 消息入库，下一轮模型能看到自己说过什么。文件通道无法附带文字（`upload_private_file` 是独立 action），传了也只会提示“文字未发出”。
   - 图片/视频消息发送失败时自动回退文件通道，工具结果里会写明回退原因。
   - 单文件上限 `agent.max_file_bytes`（默认 4 GiB，与 SnowLuma 的文件上传上限对齐）；上传超时按文件大小放宽，不再固定 120 秒。
   - 需要把宿主目录挂进 SnowLuma 容器（见下文部署）。

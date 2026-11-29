@@ -120,7 +120,8 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
    - 图片（png/jpg/jpeg/gif/webp/bmp）默认发 `image` 段（图片消息）；软约束，前台可传 `channel=file` 改走文件通道。
    - 视频（mp4/m4v/mov）≤100 MiB 发 `video` 段（视频消息）；>100 MiB 是硬约束，一律走文件通道。
    - 其他类型走 `upload_private_file`，路径是 `file://<agent.outbox_mount>/<name>`。
-4. 图片/视频消息发送失败时回退 `upload_private_file`，并在工具结果里说明。
+4. 图片/视频可以带 `text`：文本段和媒体段拼成一条 `send_private_msg` 发出，文本同时以 assistant 消息入库；文件通道不能附带文字。
+5. 图片/视频消息发送失败时回退 `upload_private_file`，并在工具结果里说明；此时 caption 不发送也不入库。
 5. SnowLuma 容器必须把 outbox 挂到 `agent.outbox_mount`（本部署是 `/outbox`）。
 
 ## 提示词
