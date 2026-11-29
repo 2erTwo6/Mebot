@@ -292,9 +292,23 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 	if !strings.Contains(system, "人设与说话风格") || !strings.Contains(system, "主人是 owner") {
 		t.Fatalf("persona missing from frontdesk system: %q", system)
 	}
-	for _, want := range []string{"无权质疑后台 worker", "不要自行辟谣", "派新的后台任务去查证"} {
+	for _, want := range []string{
+		"传话筒",
+		"可以为了表达清楚重新组织措辞",
+		"不得新增、删去、曲解或扩大用户的信息",
+		"除非用户明确要求，不要逐字照搬",
+		"不要替用户拆解步骤",
+		"无权质疑后台 worker",
+		"不要自行辟谣",
+		"派新的后台任务去查证",
+	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("frontdesk system missing %q: %q", want, system)
+		}
+	}
+	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…"} {
+		if strings.Contains(system, unwanted) {
+			t.Fatalf("frontdesk system should not contain planning template %q: %q", unwanted, system)
 		}
 	}
 	for _, dynamic := range []string{"昵称：", "运行中的任务", "等待回答的询问", "当前时间：", "当前时间（北京时间）", "当前没有运行中的任务"} {
@@ -317,6 +331,18 @@ func TestFrontdeskToolsDoNotExposeShellOrFileReads(t *testing.T) {
 	}
 	if !hasSchedule {
 		t.Fatal("frontdesk must expose schedule_task")
+	}
+	for _, tool := range m.frontdeskTools(nil) {
+		switch tool.Function.Name {
+		case "dispatch":
+			if !strings.Contains(tool.Function.Description, "不得新增、删去、曲解或扩大用户信息") {
+				t.Fatalf("dispatch should describe relay semantics: %q", tool.Function.Description)
+			}
+		case "schedule_task":
+			if !strings.Contains(tool.Function.Description, "到点自动拉起后台 worker") {
+				t.Fatalf("schedule_task description changed unexpectedly: %q", tool.Function.Description)
+			}
+		}
 	}
 }
 
