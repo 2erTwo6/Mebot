@@ -158,7 +158,7 @@ go build -o bin/mebot ./cmd/mebot
 
 只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念。如果前台正在处理一轮回复，此时再发消息会直接收到“正在处理之前的任务…”并等待，不会入库。任何 `/` 开头的未知命令只会得到“指令不存在”，不会触发模型或进入上下文。
 
-纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。私聊图片固定不做 VLM 转述：前台模型支持视觉时直接看原图，否则只显示 `[图片]`。
+纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。私聊图片固定不做 VLM 转述：前台模型支持视觉时直接看原图，否则只显示 `[图片]`。图片下载完成后，文本里会附带 `[图片: 本地路径: …]`（下载中的图片没有路径），前台可以直接把该路径写进 `dispatch`，不用让 worker 去磁盘上找图。图片+文字的混合消息会先等图片下载与去重结束（最多 8 秒）再唤醒模型；去重后才出现的 canonical 图也会补进本轮上下文，避免只看到 `[图片]` 占位符。
 
 ```text
 /clear            清空私聊历史
@@ -205,7 +205,13 @@ go build -o bin/mebot ./cmd/mebot
 - worker 结束、提问、撤回完成，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。
 - `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
 - `interject`：给运行中的任务传话，可以催促、补充要求、改变方向；传 `cancel: true` 会走撤回恢复流程，任务最终标记为“已撤回”。`/cancel` 命令仍然保留。
-- 交付文件：`send_file` 把文件复制到 `agent.outbox`，再通过 OneBot `upload_private_file` 以 `file://<outbox_mount>/<name>` 发给 SnowLuma。需要把宿主目录挂进 SnowLuma 容器（见下文部署）。
+- 交付文件：`send_file` 把文件复制到 `agent.outbox`，再按扩展名选通道：
+  - 图片（png/jpg/jpeg/gif/webp/bmp）默认发图片消息（`image` 段），聊天里直接显示；这是软约束，前台判断用户要原图/原始画质或格式不合适时可以传 `channel=file` 强制走文件通道。
+  - 视频（mp4/m4v/mov）不超过 100 MiB 发视频消息（`video` 段）；超过 100 MiB 是硬约束，一律走文件通道。
+  - 其他类型走 `upload_private_file`，以 `file://<outbox_mount>/<name>` 发给 SnowLuma。
+  - 图片/视频消息发送失败时自动回退文件通道，工具结果里会写明回退原因。
+  - 单文件上限 `agent.max_file_bytes`（默认 4 GiB，与 SnowLuma 的文件上传上限对齐）；上传超时按文件大小放宽，不再固定 120 秒。
+  - 需要把宿主目录挂进 SnowLuma 容器（见下文部署）。
 
 群聊不接 frontdesk，也没有任何工具，行为不变。
 
@@ -304,7 +310,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
 | `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |
-| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、文件大小上限与 worker 追加提示词 `append_prompt` |
+| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、交付/接收文件大小上限与 worker 追加提示词 `append_prompt` |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
 
@@ -339,6 +345,8 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - frontdesk 没有 `bash`、`ls`、`tree`、`cat` 等执行或读取工具，也没有 `web_search` / `web_extract`；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
 - worker 的 `bash` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用。
 - 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
+- 交付上限（`agent.max_file_bytes`，4 GiB）和接收附件上限（`agent.max_download_bytes`，20 MiB）是分开的：接收下载在消息入库路径上同步执行且固定 60 秒超时，调大会阻塞入库并留下半截文件。
+- 视频消息通道只按扩展名判断，非 mp4/m4v/mov 的容器仍走文件通道；QQ 是否会拒收某个具体视频（编码/时长）不做预检，失败时回退文件。
 - 私聊仅 owner；群白名单默认拒绝。
 - 配置修改后需要重启，不支持热加载。
 - 定时任务依赖进程常驻；停机期间错过的规则只在重启后补跑一次，不保证按原时刻执行。汇报偏移是“计划执行时间 + 偏移”，不是“任务完成时间 + 偏移”。

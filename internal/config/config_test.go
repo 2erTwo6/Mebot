@@ -216,3 +216,23 @@ func TestAppendPromptDefaultAndOverride(t *testing.T) {
 		t.Fatalf("append prompt = %q, want 你好", cfg.Agent.AppendPrompt)
 	}
 }
+
+func TestDefaultMaxFileBytes(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mebot.yaml")
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.MaxFileBytes != 4<<30 {
+		t.Fatalf("max_file_bytes = %d, want 4 GiB", cfg.Agent.MaxFileBytes)
+	}
+	if cfg.Agent.MaxDownloadBytes != 20<<20 {
+		t.Fatalf("max_download_bytes = %d, want 20 MiB", cfg.Agent.MaxDownloadBytes)
+	}
+}

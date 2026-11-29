@@ -248,8 +248,8 @@ func TestBuildPrivateNeverUsesCaptions(t *testing.T) {
 	if strings.Contains(text, "不该出现在私聊的转述") {
 		t.Fatalf("private non-vision prompt used caption: %q", text)
 	}
-	if !strings.Contains(text, "[图片]") {
-		t.Fatalf("private non-vision placeholder = %q", text)
+	if !strings.Contains(text, "[图片: 本地路径: "+imgPath+"]") {
+		t.Fatalf("private non-vision prompt missing image path: %q", text)
 	}
 
 	images["img"] = model.ImageAsset{ID: "img", Status: model.ImagePendingCaption, LocalPath: imgPath}
@@ -351,5 +351,56 @@ func TestBuildPrivatePrefersNewestImages(t *testing.T) {
 	}
 	if imageCount != 6 {
 		t.Fatalf("images sent = %d, want 6", imageCount)
+	}
+}
+
+func TestBuildPrivateImageCarriesLocalPath(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "x.jpg")
+	if err := os.WriteFile(imgPath, []byte("fake-jpeg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []model.Message{{Role: "user",
+		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}
+	images := map[string]model.ImageAsset{
+		"img": {ID: "img", Status: model.ImageDone, LocalPath: imgPath, MIME: "image/jpeg"},
+	}
+
+	for _, vision := range []bool{false, true} {
+		out := BuildPrivate("sys", msgs, images, vision)
+		text := messageText(out[len(out)-1])
+		if !strings.Contains(text, "[图片: 本地路径: "+imgPath+"]") {
+			t.Fatalf("vision=%v prompt missing image path: %q", vision, text)
+		}
+		if vision != messageHasImage(out[len(out)-1]) {
+			t.Fatalf("vision=%v image attachment mismatch", vision)
+		}
+	}
+}
+
+func TestBuildPrivateDuplicateImageUsesCanonicalPath(t *testing.T) {
+	msgs := []model.Message{{Role: "user",
+		Parts: []model.Part{{Type: model.PartImage, ImageID: "dup"}}}}
+	images := map[string]model.ImageAsset{
+		"dup":  {ID: "dup", Status: model.ImageDuplicate, CanonicalID: "orig"},
+		"orig": {ID: "orig", Status: model.ImageDone, LocalPath: "/data/media/orig.jpg"},
+	}
+	out := BuildPrivate("sys", msgs, images, false)
+	text := messageText(out[len(out)-1])
+	if !strings.Contains(text, "/data/media/orig.jpg") {
+		t.Fatalf("duplicate image must resolve to canonical path: %q", text)
+	}
+}
+
+func TestBuildPrivatePendingImageHasNoPath(t *testing.T) {
+	msgs := []model.Message{{Role: "user",
+		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}
+	images := map[string]model.ImageAsset{
+		"img": {ID: "img", Status: model.ImagePendingDownload},
+	}
+	out := BuildPrivate("sys", msgs, images, false)
+	text := messageText(out[len(out)-1])
+	if strings.Contains(text, "本地路径") || !strings.Contains(text, "加载中") {
+		t.Fatalf("pending image prompt = %q", text)
 	}
 }

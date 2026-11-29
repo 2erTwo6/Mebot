@@ -11,6 +11,7 @@ import (
 
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
+	"github.com/2erTwo6/mebot/internal/onebot"
 )
 
 func (m *Manager) frontdeskSystem() string {
@@ -23,9 +24,9 @@ func (m *Manager) frontdeskSystem() string {
 - 后台任务异步执行；任务结束、任务提问、撤回完成都会以「[系统通知]」的形式发给你。
 - 你无权质疑后台 worker 返回的信息真假，也没有独立核实能力。即使 worker 的结论看起来离谱，也不要自行辟谣、反驳、判定为“假的/谣言/不可信”，不要加“请谨慎看待”之类的判断；你的职责是转述 worker 的报告和它给出的依据。worker 明确标注不确定或失败时，照原话转述。
 - 用户要求核实或辟谣时，派新的后台任务去查证，再把 worker 的查证结果转述给用户；不要自己下结论。
-- 交付产品用 send_file（会把文件复制到共享目录并上传给用户）。
+- 交付产品用 send_file（会把文件复制到共享目录再发送）。图片默认走图片消息，视频不超过 100MB 走视频消息，其他类型和超过 100MB 的视频自动走文件消息。图片走哪条通道由你决定，默认图片通道：只有用户明确要原图/原始画质，或图片格式不适合发图片消息时，才传 channel=file 强制走文件通道；视频不用你判断大小。
 - 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
-- 用户发来的文件会显示为「[文件: 名字，本地路径: …]」；需要处理时把路径写进 dispatch 的任务提示词，不要猜路径。
+- 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把路径写进 dispatch 的任务提示词，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能自己回答就调用 answer_task；需要用户拿主意，就把问题转述给用户，等用户回复后再 answer_task。
 - 需要催促、补充要求或改变方向时，用 interject 传话；worker 会在下一次模型调用前看到。
 - 用户明确要求撤回/还原某个任务时，用 interject 并把 cancel 设为 true；任务会走恢复流程，最终状态记为“已撤回”。
@@ -181,13 +182,14 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 
 	case "send_file":
 		var args struct {
-			Path string `json:"path"`
-			Name string `json:"name"`
+			Path    string `json:"path"`
+			Name    string `json:"name"`
+			Channel string `json:"channel"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", err
 		}
-		return m.sendFile(ctx, session, args.Path, args.Name)
+		return m.sendFile(ctx, session, args.Path, args.Name, args.Channel)
 	case "dispatch":
 		var args struct {
 			Title  string `json:"title"`
@@ -306,12 +308,17 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 	return []llm.Tool{
 
-		llm.NewTool("send_file", "把一个文件交付给用户（复制到共享目录并上传）。",
+		llm.NewTool("send_file", "把一个文件交付给用户。默认按类型选通道：图片走图片消息，视频（不超过 100MB）走视频消息，其余类型和超过 100MB 的视频走文件消息；图片需要交付原始文件时用 channel=file。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"path": map[string]any{"type": "string", "description": "要发送的文件路径"},
 					"name": map[string]any{"type": "string", "description": "显示的文件名，默认使用原文件名"},
+					"channel": map[string]any{
+						"type":        "string",
+						"enum":        []string{"auto", "file"},
+						"description": "auto（默认）按类型自动选通道；file 强制走文件通道（图片要交付原始文件时使用，视频超过 100MB 本来就只能是文件）",
+					},
 				},
 				"required": []string{"path"},
 			}),
@@ -391,10 +398,19 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 	}
 }
 
-// sendFile copies a file into the shared outbox and asks OneBot to upload it.
-func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, name string) (string, error) {
+// sendFile copies a file into the shared outbox and delivers it through the
+// channel picked for its type: images as image messages, small videos as video
+// messages, and everything else (including videos over 100MB) as file uploads.
+func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, name, channel string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path is required")
+	}
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	if channel == "" {
+		channel = "auto"
+	}
+	if channel != "auto" && channel != "file" {
+		return "", fmt.Errorf("channel 只能是 auto 或 file")
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -407,8 +423,9 @@ func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, na
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("not a regular file")
 	}
-	if info.Size() > m.cfg.Agent.MaxFileBytes {
-		return "", fmt.Errorf("文件过大（%d 字节，上限 %d）", info.Size(), m.cfg.Agent.MaxFileBytes)
+	size := info.Size()
+	if size > m.cfg.Agent.MaxFileBytes {
+		return "", fmt.Errorf("文件过大（%d 字节，上限 %d）", size, m.cfg.Agent.MaxFileBytes)
 	}
 	name = filepath.Base(strings.TrimSpace(name))
 	if name == "" || name == "." || name == "/" {
@@ -429,10 +446,55 @@ func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, na
 	}
 	_ = os.Chmod(dest, 0o644)
 	containerPath := strings.TrimRight(m.cfg.Agent.OutboxMount, "/") + "/" + name
-	if err := m.api.UploadPrivateFile(ctx, session.PeerID, containerPath, name); err != nil {
+	sizeLabel := humanSize(size)
+	decision := chooseDelivery(abs, size, channel == "file")
+	if decision == channelImage || decision == channelVideo {
+		label := "图片"
+		if decision == channelVideo {
+			label = "视频"
+		}
+		mediaErr := m.deliverMedia(ctx, session, decision, containerPath, size)
+		if mediaErr == nil {
+			return fmt.Sprintf("已按%s消息发送 %s（%s）。", label, name, sizeLabel), nil
+		}
+		if ctx.Err() != nil {
+			return "", mediaErr
+		}
+		if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
+			return "", fmt.Errorf("%s消息发送失败（%v），回退文件通道也失败：%w", label, mediaErr, err)
+		}
+		return fmt.Sprintf("%s消息发送失败（%v），已回退为文件发送 %s（%s）。", label, mediaErr, name, sizeLabel), nil
+	}
+	if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("已发送文件 %s（%s）。", name, humanSize(info.Size())), nil
+	if classifyDelivery(abs) == channelVideo && size > maxVideoMessageBytes {
+		return fmt.Sprintf("视频超过 100MB，已按文件发送 %s（%s）。", name, sizeLabel), nil
+	}
+	return fmt.Sprintf("已发送文件 %s（%s）。", name, sizeLabel), nil
+}
+
+// deliverMedia sends one image or video segment; the protocol side uploads the
+// file itself, so the budget scales with the file size.
+func (m *Manager) deliverMedia(ctx context.Context, session *model.Session, kind deliveryChannel, containerPath string, size int64) error {
+	segmentType := "image"
+	if kind == channelVideo {
+		segmentType = "video"
+	}
+	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout(size))
+	defer cancel()
+	_, err := m.api.SendPrivate(ctx, session.PeerID, []onebot.Segment{{
+		Type: segmentType,
+		Data: map[string]any{"file": "file://" + containerPath},
+	}})
+	return err
+}
+
+// deliverFile uploads the outbox copy as a regular file message.
+func (m *Manager) deliverFile(ctx context.Context, session *model.Session, containerPath, name string, size int64) error {
+	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout(size))
+	defer cancel()
+	return m.api.UploadPrivateFile(ctx, session.PeerID, containerPath, name)
 }
 
 func humanSize(n int64) string {

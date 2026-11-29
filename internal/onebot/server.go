@@ -312,10 +312,7 @@ func (s *Server) SendGroup(ctx context.Context, groupID int64, message []Segment
 
 // SendPrivate sends a private message and returns its OneBot message id.
 func (s *Server) SendPrivate(ctx context.Context, userID int64, message []Segment) (int64, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := withDefaultTimeout(ctx, 30*time.Second)
 	defer cancel()
 	data, err := s.Call(ctx, "send_private_msg", map[string]any{
 		"user_id":     userID,
@@ -332,10 +329,7 @@ func (s *Server) SendPrivate(ctx context.Context, userID int64, message []Segmen
 // friend. path is a path visible to the protocol implementation (for example
 // the container path of a mounted outbox), name is the displayed file name.
 func (s *Server) UploadPrivateFile(ctx context.Context, userID int64, path, name string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	ctx, cancel := withDefaultTimeout(ctx, 120*time.Second)
 	defer cancel()
 	_, err := s.Call(ctx, "upload_private_file", map[string]any{
 		"user_id":     userID,
@@ -344,6 +338,19 @@ func (s *Server) UploadPrivateFile(ctx context.Context, userID int64, path, name
 		"upload_file": true,
 	})
 	return err
+}
+
+// withDefaultTimeout applies d only when the caller supplied no deadline, so a
+// caller that knows how long its upload can take (large media or files) wins
+// over the fixed defaults.
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // GetMessage fetches a message, used to refresh expired image URLs.

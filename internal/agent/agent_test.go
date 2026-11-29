@@ -26,26 +26,38 @@ type sentMsg struct {
 }
 
 type fakeSender struct {
-	mu    sync.Mutex
-	msgs  []sentMsg
-	files []string
-	ch    chan sentMsg
+	mu       sync.Mutex
+	msgs     []sentMsg
+	files    []string
+	media    []onebot.Segment
+	mediaErr error
+	ch       chan sentMsg
 }
 
 func (f *fakeSender) SendPrivate(_ context.Context, userID int64, message []onebot.Segment) (int64, error) {
 	var b strings.Builder
+	hasMedia := false
 	for _, s := range message {
 		if s.Type == "text" {
 			if v, ok := s.Data["text"].(string); ok {
 				b.WriteString(v)
 			}
+			continue
 		}
+		hasMedia = true
 	}
 	m := sentMsg{userID: userID, text: b.String()}
 	f.mu.Lock()
 	f.msgs = append(f.msgs, m)
+	if hasMedia {
+		f.media = append(f.media, message...)
+	}
+	mediaErr := f.mediaErr
 	f.mu.Unlock()
 	f.ch <- m
+	if hasMedia && mediaErr != nil {
+		return 0, mediaErr
+	}
 	return 1000 + int64(len(f.msgs)), nil
 }
 

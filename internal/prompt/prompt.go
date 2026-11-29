@@ -489,18 +489,29 @@ func resolvePrivateImage(id string, images map[string]model.ImageAsset, supports
 			a = c
 		}
 	}
+	// The file path travels with the image so the frontdesk can hand it to a
+	// worker without searching the disk. Prefer the original bytes; the vision
+	// copy is only a fallback.
+	path := a.LocalPath
+	if path == "" {
+		path = a.VisionPath
+	}
+	pathLabel := ""
+	if path != "" {
+		pathLabel = "[图片: 本地路径: " + path + "]"
+	}
 	// Private chat never uses VLM captions. A vision model gets the original
-	// image; other models get a neutral placeholder.
+	// image; other models only get the path/placeholder text.
 	if supportsVision {
-		path := a.VisionPath
-		if path == "" {
-			path = a.LocalPath
+		visionPath := a.VisionPath
+		if visionPath == "" {
+			visionPath = a.LocalPath
 		}
-		if path != "" {
-			data, err := os.ReadFile(path)
+		if visionPath != "" {
+			data, err := os.ReadFile(visionPath)
 			if err == nil && len(data) > 0 {
-				mime := visionMIME(a, path)
-				return "", "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+				mime := visionMIME(a, visionPath)
+				return pathLabel, "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
 			}
 		}
 	}
@@ -508,8 +519,14 @@ func resolvePrivateImage(id string, images map[string]model.ImageAsset, supports
 	case model.ImagePendingDownload, model.ImageDownloading:
 		return "[图片: 加载中]", ""
 	case model.ImageFailed:
+		if pathLabel != "" {
+			return pathLabel, ""
+		}
 		return "[图片: 加载失败]", ""
 	default:
+		if pathLabel != "" {
+			return pathLabel, ""
+		}
 		return "[图片]", ""
 	}
 }

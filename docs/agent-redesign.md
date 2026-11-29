@@ -36,7 +36,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 
 | 工具 | 作用 |
 |---|---|
-| `send_file` | 复制到 outbox，再走 OneBot `upload_private_file` |
+| `send_file` | 复制到 outbox，再按类型走图片/视频消息或 `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
 | `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
 | `interject` | 给运行中的任务传话；`cancel: true` 时走撤回恢复流程并把任务标为 `revoked` |
@@ -87,7 +87,7 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 
 ### 触发规则
 
-私聊只有带可见文字的消息才唤醒前台。纯图片/纯文件入库后回一句固定的“我已收到你发送过来的图片/文件，请问需要我做什么？”，不调用模型；纯表情不回复。文字 + 图片的混合消息按文字处理，正常触发。私聊图片固定不做 VLM 转述，直接交给支持视觉的前台模型；群聊图片（含 QQ 表情包 image 段）在 `image.caption.enabled` 打开时由 VLM 转述，私聊表情包仍显示 `[表情包]`。
+私聊只有带可见文字的消息才唤醒前台。纯图片/纯文件入库后回一句固定的“我已收到你发送过来的图片/文件，请问需要我做什么？”，不调用模型；纯表情不回复。文字 + 图片的混合消息按文字处理，正常触发。私聊图片固定不做 VLM 转述，直接交给支持视觉的前台模型，并在文本里附带 `[图片: 本地路径: …]` 供前台派活；群聊图片（含 QQ 表情包 image 段）在 `image.caption.enabled` 打开时由 VLM 转述，私聊表情包仍显示 `[表情包]`。
 
 ### 派活 / 完成
 
@@ -114,10 +114,14 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 
 ### 文件交付
 
-1. `send_file` 检查大小（`agent.max_file_bytes`，默认 20MB）。
+1. `send_file` 检查大小（`agent.max_file_bytes`，默认 4 GiB）。
 2. 复制到 `agent.outbox`（宿主机路径），文件名冲突时加后缀。
-3. 调 OneBot `upload_private_file`，路径是 `file://<agent.outbox_mount>/<name>`。
-4. SnowLuma 容器必须把 outbox 挂到 `agent.outbox_mount`（本部署是 `/outbox`）。
+3. 按扩展名选通道：
+   - 图片（png/jpg/jpeg/gif/webp/bmp）默认发 `image` 段（图片消息）；软约束，前台可传 `channel=file` 改走文件通道。
+   - 视频（mp4/m4v/mov）≤100 MiB 发 `video` 段（视频消息）；>100 MiB 是硬约束，一律走文件通道。
+   - 其他类型走 `upload_private_file`，路径是 `file://<agent.outbox_mount>/<name>`。
+4. 图片/视频消息发送失败时回退 `upload_private_file`，并在工具结果里说明。
+5. SnowLuma 容器必须把 outbox 挂到 `agent.outbox_mount`（本部署是 `/outbox`）。
 
 ## 提示词
 
@@ -140,7 +144,8 @@ agent:
   ask_timeout: 30m
   revoke_steps: 0      # 0 = 不限
   max_output_bytes: 32768
-  max_file_bytes: 20971520
+  max_file_bytes: 4294967296
+  max_download_bytes: 20971520
 ```
 
 ## 已知取舍

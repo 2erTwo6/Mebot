@@ -54,7 +54,7 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 			MaxParallelTasks: 1, MaxSteps: 2,
 			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
 			MaxOutputBytes: 4096,
-			MaxFileBytes:   1 << 20},
+			MaxFileBytes:   1 << 20, MaxDownloadBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -184,7 +184,7 @@ func TestPrivateReplyAndHistory(t *testing.T) {
 			MaxParallelTasks: 1, MaxSteps: 2,
 			TaskTimeout: config.Duration(5 * time.Second), AskTimeout: config.Duration(5 * time.Second),
 			MaxOutputBytes: 4096,
-			MaxFileBytes:   1 << 20},
+			MaxFileBytes:   1 << 20, MaxDownloadBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -305,7 +305,7 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2, TaskTimeout: config.Duration(5 * time.Second),
 			AskTimeout:     config.Duration(5 * time.Second),
-			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20, MaxDownloadBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -415,7 +415,7 @@ func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
-			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20, MaxDownloadBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -523,7 +523,7 @@ func TestPrivateBusyGuard(t *testing.T) {
 		Image: config.ImageConfig{Caption: config.CaptionConfig{Enabled: false}, MaxBytes: 1 << 20},
 		Agent: config.AgentConfig{Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, FrontdeskSteps: 5, MaxSteps: 2, AskTimeout: config.Duration(5 * time.Second),
-			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20},
+			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20, MaxDownloadBytes: 1 << 20},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

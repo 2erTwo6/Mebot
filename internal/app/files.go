@@ -28,12 +28,12 @@ func (a *App) downloadIncomingFiles(ctx context.Context, p *onebot.Parsed) {
 			part.Text = fmt.Sprintf("[文件: %s（没有下载地址）]", ref.Name)
 			continue
 		}
-		if ref.Size > a.cfg.Agent.MaxFileBytes {
-			part.Text = fmt.Sprintf("[文件: %s（%d 字节，超过上限 %d，未下载）]", ref.Name, ref.Size, a.cfg.Agent.MaxFileBytes)
+		if ref.Size > a.cfg.Agent.MaxDownloadBytes {
+			part.Text = fmt.Sprintf("[文件: %s（%d 字节，超过上限 %d，未下载）]", ref.Name, ref.Size, a.cfg.Agent.MaxDownloadBytes)
 			continue
 		}
 		dir := filepath.Join(a.cfg.DataDir, "files", uuid.NewString())
-		path, size, err := downloadTo(ctx, dir, ref.Name, ref.URL, a.cfg.Agent.MaxFileBytes)
+		path, size, err := downloadTo(ctx, dir, ref.Name, ref.URL, a.cfg.Agent.MaxDownloadBytes)
 		if err != nil {
 			a.log.Warn("download incoming file", "name", ref.Name, "err", err)
 			part.Text = fmt.Sprintf("[文件: %s（下载失败）]", ref.Name)

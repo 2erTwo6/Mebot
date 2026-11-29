@@ -120,7 +120,12 @@ agent:
   ask_timeout: 30m
   revoke_steps: 0
   max_output_bytes: 32768
-  max_file_bytes: 20971520
+  # send_file 交付的单文件上限。4 GiB 对齐 SnowLuma 的文件上传上限；
+  # 超过会在复制进 outbox 之前就拒绝。
+  max_file_bytes: 4294967296
+  # 接收附件的下载上限，和交付上限分开：下载是同步的且固定 60 秒超时，
+  # 调大会阻塞消息入库并留下半截文件，默认保持 20 MiB。
+  max_download_bytes: 20971520
 
 log:
   level: info            # debug | info | warn | error

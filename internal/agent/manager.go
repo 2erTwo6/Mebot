@@ -1004,10 +1004,10 @@ func (m *Manager) waitForImageDownload(ctx context.Context, msgs []model.Message
 			}
 		}
 		if !pending {
-			return images
+			break
 		}
 		if time.Now().After(deadline) {
-			return images
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -1015,6 +1015,27 @@ func (m *Manager) waitForImageDownload(ctx context.Context, msgs []model.Message
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
+	// Dedup can resolve after loadHistory ran: a freshly downloaded image may
+	// turn into a duplicate whose canonical asset was never in the map. Load
+	// those now, otherwise BuildPrivate renders "[图片]" with no path and no
+	// image for an image+text message.
+	missing := make([]string, 0, 4)
+	for _, a := range images {
+		if a.CanonicalID == "" {
+			continue
+		}
+		if _, ok := images[a.CanonicalID]; !ok {
+			missing = append(missing, a.CanonicalID)
+		}
+	}
+	if len(missing) > 0 {
+		if canon, err := m.store.ListImagesByIDs(ctx, missing); err == nil {
+			for id, a := range canon {
+				images[id] = a
+			}
+		}
+	}
+	return images
 }
 
 func imageTerminal(status string) bool {

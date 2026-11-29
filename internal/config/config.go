@@ -193,6 +193,16 @@ const DefaultAppendPrompt = `你是 Mebot 的执行 agent，在一个独立的�
 - 需要从国际互联网拉取资源时，可尝试在本机的7890/7897端口上查找可用的代理或走镜像源。
 任务标题：%s`
 
+// DefaultMaxFileBytes is the delivery ceiling: 4 GiB, the file-upload ceiling
+// of the OneBot protocol side (SnowLuma's FILE_UPLOAD_MAX_BYTES). Any larger
+// file is rejected before the outbox copy, so it is never uploaded.
+const (
+	DefaultMaxFileBytes = 4 << 30
+	// DefaultMaxDownloadBytes keeps incoming attachment downloads at the
+	// historical 20 MiB so a huge file cannot stall ingestion.
+	DefaultMaxDownloadBytes = 20 << 20
+)
+
 // AgentConfig controls the private frontdesk/worker runtime.
 type AgentConfig struct {
 	Workspace   string `yaml:"workspace"`
@@ -211,7 +221,14 @@ type AgentConfig struct {
 	AskTimeout       Duration `yaml:"ask_timeout"`
 	RevokeSteps      int      `yaml:"revoke_steps"`
 	MaxOutputBytes   int      `yaml:"max_output_bytes"`
-	MaxFileBytes     int64    `yaml:"max_file_bytes"`
+	// MaxFileBytes caps send_file delivery. The default matches the protocol
+	// side's 4 GiB upload ceiling.
+	MaxFileBytes int64 `yaml:"max_file_bytes"`
+	// MaxDownloadBytes caps incoming attachment downloads. It stays small
+	// because ingestion is synchronous and each download has a fixed 60s
+	// budget; a bigger value would stall the message queue and leave partial
+	// files behind.
+	MaxDownloadBytes int64 `yaml:"max_download_bytes"`
 }
 
 // WebSearchConfig controls the optional Tavily web search tool exposed to
@@ -405,7 +422,8 @@ func defaults() *Config {
 			AskTimeout:       Duration(30 * time.Minute),
 			RevokeSteps:      0,
 			MaxOutputBytes:   32768,
-			MaxFileBytes:     20 << 20,
+			MaxFileBytes:     DefaultMaxFileBytes,
+			MaxDownloadBytes: DefaultMaxDownloadBytes,
 		},
 		Log: LogConfig{Level: "info", Format: "text"},
 	}
@@ -509,7 +527,10 @@ func (c *Config) Validate() error {
 		c.Agent.MaxOutputBytes = 32768
 	}
 	if c.Agent.MaxFileBytes <= 0 {
-		c.Agent.MaxFileBytes = 20 << 20
+		c.Agent.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if c.Agent.MaxDownloadBytes <= 0 {
+		c.Agent.MaxDownloadBytes = DefaultMaxDownloadBytes
 	}
 	if c.Agent.Outbox == "" {
 		c.Agent.Outbox = filepath.Join(c.DataDir, "outbox")
