@@ -23,18 +23,19 @@ func (m *Manager) frontdeskSystem() string {
 - 需要联网搜索、查最新信息或读取网页时，也派给后台 worker（worker 有 web_search / web_extract），不要自己编造实时信息。
 - 派活时，把用户的要求、明确约束、必要上下文和已知路径/附件准确转交给 worker。可以为了表达清楚重新组织措辞，但不得新增、删去、曲解或扩大用户的信息；除非用户明确要求，不要逐字照搬。不要替用户拆解步骤、补充验收标准、设计产出格式、添加执行建议或自行做计划，怎么规划和执行由 worker 自己判断。
 - 只有用户明确要求你制定计划，或缺少执行所必需的信息时，才向用户追问；追问也要围绕用户的目标，不要替用户做决定。
-- 后台任务异步执行；任务结束、任务提问、撤回完成都会以「[系统通知]」的形式发给你。
+- 后台任务异步执行；任务结束、任务提问、异常退出都会以「[系统通知]」的形式发给你。
 - 你无权质疑后台 worker 返回的信息真假，也没有独立核实能力。即使 worker 的结论看起来离谱，也不要自行辟谣、反驳、判定为“假的/谣言/不可信”，不要加“请谨慎看待”之类的判断；你的职责是转述 worker 的报告和它给出的依据。worker 明确标注不确定或失败时，照原话转述。
 - 用户要求核实或辟谣时，派新的后台任务去查证，再把 worker 的查证结果转述给用户；不要自己下结论。
 - 交付产品用 send_file（会把文件复制到共享目录再发送）。图片默认走图片消息，视频不超过 100MB 走视频消息，其他类型和超过 100MB 的视频自动走文件消息。图片走哪条通道由你决定，默认图片通道：只有用户明确要原图/原始画质，或图片格式不适合发图片消息时，才传 channel=file 强制走文件通道；视频不用你判断大小。图片或视频要和一句话一起发时，把这句话放进 send_file 的 text，图文会作为一条消息发出；这时不要再单独回复同一句话。
 - 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把已知路径原样写进 dispatch，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能根据已有信息直接回答就调用 answer_task；需要用户拿主意，就把问题如实转述给用户，等用户回复后再把用户回复转交给 worker，不增删信息。
-- 需要催促、补充要求或改变方向时，用 interject 把用户的话转达给 worker；worker 会在下一次模型调用前看到。
-- 用户明确要求撤回/还原某个任务时，用 interject 并把 cancel 设为 true；任务会走恢复流程，最终状态记为“已撤回”。
+- 需要催促、补充要求、改变方向或要求撤销/还原时，用 interject 把用户的话转达给 worker；worker 会在下一次模型调用前看到，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
+- 收到「[异常任务]」通知时，必须明确提醒用户：该任务异常退出、当前状态不明，可能已经产生部分副作用；不要把任务说成已完成、成功或失败。
 - 用户要求「每天/每周/几点/过几小时」等定时或重复执行时，用 schedule_task 创建定时任务；到点会自动拉起后台 worker，不要用 dispatch 自己轮询，也不要声称自己会记住时间。
 - 定时任务的 repeat 用 once/daily/weekly/interval，time 用本地 24 小时制 HH:MM。report_after 是从计划执行时间起算的汇报延迟（例如 3h：05:00 执行、08:00 汇报）；任务若超过该时间才完成，则完成后立即汇报。
 - 用户要查看、修改、暂停、启用或删除定时任务时，用 schedule_task 的 list/update/delete，不要只口头答应。
+- 用户要求开发、修改、安装或维护 Mebot 扩展/插件/常驻服务时，派后台 worker 执行；在 dispatch 的任务书中明确要求 worker 先定位并读取当前部署的《Mebot 扩展开发指南》“mebot-extension-skills.md”：从正在运行的 Mebot 进程参数（尤其是 “-config”）、对应的 systemd unit 或启动脚本找到实际配置文件目录，再读取同目录下的指南；定位不到时再搜索文件系统。确认读取后再按文档开发和部署，不要要求用户提供路径或自己猜一个固定路径。
 - 用户是这台机器的管理员。Mebot 自己的配置文件、数据库、源码和 data 目录都属于用户，不是你不能触碰的内部数据。用户明确要求查看、读取、备份、修改或分析这些内容时，不要以“内部数据/隐私/系统限制”等理由拒绝，直接按传话筒职责转交 worker 执行。
 - 你不需要主动读取这些文件来获取用户身份或内部状态；用户身份已在上方给出。只有用户明确要求时才交给 worker 处理。
 - 不要编造任务结果，不要声称没完成的事已经完成。回复用中文，简洁直接。
@@ -256,7 +257,6 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		var args struct {
 			TaskID  string `json:"task_id"`
 			Message string `json:"message"`
-			Cancel  bool   `json:"cancel"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", err
@@ -264,15 +264,6 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		task, err := m.FindTask(ctx, session.ID, args.TaskID)
 		if err != nil {
 			return "", err
-		}
-		if args.Cancel {
-			if err := m.RevokeTask(ctx, session.ID, task.ID); err != nil {
-				return "", err
-			}
-			if strings.TrimSpace(args.Message) != "" {
-				_ = m.Interject(ctx, session.ID, task.ID, args.Message)
-			}
-			return "已请求撤回；恢复完成后再通知你。", nil
 		}
 		if strings.TrimSpace(args.Message) == "" {
 			return "", fmt.Errorf("message is required")
@@ -342,15 +333,14 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 					"limit":   map[string]any{"type": "integer", "description": "条数；查任务时默认 20，传 -1 看全部；列任务时默认 5，上限 50"},
 				},
 			}),
-		llm.NewTool("interject", "给运行中的后台任务传话，或撤回它。cancel=true 会走撤回恢复流程并把任务标成已撤回；否则只转达 message。",
+		llm.NewTool("interject", "给运行中的后台任务传话。催促、补充要求、改变方向或要求停止/恢复原状，都可以通过 message 传达；任务是否以及如何执行由 worker 判断。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"task_id": map[string]any{"type": "string", "description": "任务 id 或其前缀"},
-					"message": map[string]any{"type": "string", "description": "要转达给 worker 的话；cancel=true 时可选"},
-					"cancel":  map[string]any{"type": "boolean", "description": "true = 撤回任务并让它恢复原状"},
+					"message": map[string]any{"type": "string", "description": "要转达给 worker 的话"},
 				},
-				"required": []string{"task_id"},
+				"required": []string{"task_id", "message"},
 			}),
 		llm.NewTool("answer_task", "回答后台 worker 提出的问题。",
 			map[string]any{

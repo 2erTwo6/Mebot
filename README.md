@@ -10,7 +10,8 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 私聊 frontdesk / worker 隔离：frontdesk 只负责对话、派活、查任务、定时任务和交付；worker 在独立上下文执行并可在需要时反问。
 - 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
 - 可选 Tavily 联网搜索：后台 worker 和群聊可调用 `web_search` / `web_extract`；前台不直接联网，只能派活。
-- 仅接收（incoming）Webhook：默认监听 `6285`，鉴权后向指定会话注入 user 消息并拉起 LLM 回复。
+- 仅接收（incoming）Webhook：默认只监听本机 `127.0.0.1:6285`，鉴权后向指定会话注入 user 消息并拉起 LLM 回复。
+- 内置《Mebot 扩展开发指南》：首次启动自动写到配置文件旁的 `mebot-extension-skills.md`；用户要求开发扩展时，前台会派后台 worker 读取该文档并完成开发。
 
 ---
 
@@ -128,7 +129,7 @@ go build -o bin/mebot ./cmd/mebot
 
 ### 5. Incoming Webhook（可选）
 
-Mebot 默认在 `0.0.0.0:6285` 暴露一个仅接收请求的 Webhook（配置项 `webhook.listen/path`）。第一次启动时会自动生成 `webhook.token` 并写回 `mebot.yaml`；之后该 token 保持不变。请求通过鉴权后，Mebot 会向 `session_id` 指定的现有会话追加一条 `[webhook触发] <prompt>` 的 user 消息，并立即触发该会话的 LLM 回复：
+Mebot 默认在 `127.0.0.1:6285` 暴露一个仅接收请求的 Webhook（配置项 `webhook.listen/path`）；需要从其他机器访问时显式改成 `0.0.0.0:6285` 或使用反向代理。第一次启动时会自动生成 `webhook.token` 并写回 `mebot.yaml`；之后该 token 保持不变。请求通过鉴权后，Mebot 会向 `session_id` 指定的现有会话追加一条 `[webhook触发] <prompt>` 的 user 消息，并立即触发该会话的 LLM 回复：
 
 ```bash
 curl -X POST http://127.0.0.1:6285/webhook \
@@ -145,6 +146,10 @@ curl -X POST http://127.0.0.1:6285/webhook \
 - 成功返回 `202 Accepted`；鉴权失败返回 `401`，会话不存在返回 `404`，私聊正在生成时返回 `409`。
 - 该功能只有 incoming，不会向请求方回调或推送 LLM 回复；回复仍按原会话发送到 QQ（并写入会话历史）。
 
+### 6. 扩展开发指南
+
+Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文件所在目录（已存在则不覆盖）。如果用户要求开发扩展，前台 Agent 会在给后台 worker 的任务书中要求它先根据运行中的 Mebot 进程参数、systemd unit 或启动脚本定位实际配置目录，再读取其中的该文档；确认读取后按文档完成开发、常驻服务配置、验证和维护说明。这样不依赖部署时的固定绝对路径。
+
 ---
 
 ## 使用
@@ -153,6 +158,9 @@ curl -X POST http://127.0.0.1:6285/webhook \
 
 - 群里所有非命令消息都会入库，带 QQ 号、群昵称和内容；机器人自己的回复也在同一对话。
 - 默认触发：@ 机器人、回复机器人的消息、唤醒前缀、关键词。
+- 需要 @ 群友时，群模型按“@QQ号”输出；发送层会把它转换成真正的 OneBot at 段，QQ 号来自上下文中的发送者元数据。
+- 需要引用某条消息时，群模型在回复开头输出 `[引用:消息ID]`；发送层会转换成 OneBot reply 段并移除标记。消息 ID 来自上下文中的 `[消息ID:号码]` 元数据。
+- 群消息被撤回后不会删除历史；对应消息会在后续上下文里带上 `[已撤回]` 标记，撤回想通知本身不会唤醒 LLM。
 - 一个群一条历史，只能 `/clear` 清空。
 - 生成时取消息快照：只基于触发时（实际开始生成时）已经入库的消息；生成期间的新消息不会进入这次请求。
 - 群聊图片会走 VLM 转述（`image.caption.enabled`）；私聊图片固定不转述，直接交给支持视觉的前台模型。
@@ -182,7 +190,6 @@ curl -X POST http://127.0.0.1:6285/webhook \
 
 ```text
 /clear            清空私聊历史
-/cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
 /schedules        查看定时任务
 /status           运行状态
@@ -201,7 +208,7 @@ curl -X POST http://127.0.0.1:6285/webhook \
 
    worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（追加提示词，包在 `<system-reminder><user-global-instructions>` 里，内容由 `agent.append_prompt` 配置，默认说明工作目录、工具清单、报告要求和任务标题）。
 
-任务状态只有三种：`running`（运行中）、`finished`（结束，成功或失败）、`revoked`（已撤回）。
+任务状态只有三种：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。LLM/API 错误、Mebot 被杀或进程异常退出导致的中断都会标记为 `abnormal`。
 
 #### 定时任务
 
@@ -222,9 +229,10 @@ curl -X POST http://127.0.0.1:6285/webhook \
 几个行为约定：
 
 - 同时最多 5 个 worker 槽位（`agent.max_parallel_tasks`）；满了 `dispatch` 直接报忙，不排队。
-- worker 结束、提问、撤回完成，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。
+- worker 每一步的 assistant 消息、工具调用和工具结果都会立即写入 `agent_runs`，进程退出不会只留下一个空 transcript。
+- worker 结束、提问、异常退出，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。异常任务的 transcript 末尾会幂等追加一条 user 消息“任务被异常原因打断，当前状态不明”，重启后由前台提醒用户。
 - `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
-- `interject`：给运行中的任务传话，可以催促、补充要求、改变方向；传 `cancel: true` 会走撤回恢复流程，任务最终标记为“已撤回”。`/cancel` 命令仍然保留。
+- `interject`：给运行中的任务传话，可以催促、补充要求、改变方向，也可以要求停止或恢复原状；由 worker 自行判断和执行。不存在单独的撤回参数或“已撤销”状态。
 - 交付文件：`send_file` 把文件复制到 `agent.outbox`，再按扩展名选通道：
   - 图片（png/jpg/jpeg/gif/webp/bmp）默认发图片消息（`image` 段），聊天里直接显示；这是软约束，前台判断用户要原图/原始画质或格式不合适时可以传 `channel=file` 强制走文件通道。
   - 视频（mp4/m4v/mov）不超过 100 MiB 发视频消息（`video` 段）；超过 100 MiB 是硬约束，一律走文件通道。

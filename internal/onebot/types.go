@@ -66,10 +66,12 @@ type Event struct {
 	SelfID        Int64          `json:"self_id"`
 	PostType      string         `json:"post_type"`
 	MessageType   string         `json:"message_type"`
+	NoticeType    string         `json:"notice_type"`
 	SubType       string         `json:"sub_type"`
 	GroupID       Int64          `json:"group_id"`
 	GroupName     string         `json:"group_name"`
 	UserID        Int64          `json:"user_id"`
+	OperatorID    Int64          `json:"operator_id"`
 	MessageID     Int64          `json:"message_id"`
 	MessageSeq    int64          `json:"message_seq"`
 	Message       []Segment      `json:"message"`

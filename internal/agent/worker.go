@@ -22,9 +22,6 @@ import (
 	"github.com/2erTwo6/mebot/internal/websearch"
 )
 
-const revokeInstruction = "任务被用户撤回。请把这个任务对系统造成的改动恢复原状（删除新建的文件、还原改动过的文件；无法还原的部分明确说明），" +
-	"然后给出最终报告：恢复了什么、没能恢复什么。不要继续完成原任务。"
-
 // workerSystemPrompt is the fixed system prompt of every background worker.
 const workerSystemPrompt = "You are a helpful software engineer assistant."
 
@@ -89,24 +86,25 @@ func fillPrompt(tmpl string, args ...string) string {
 	return b.String()
 }
 
-// runWorker drives one LLM tool loop. stopOnRevoke makes it return as soon as
-// a revoke request is observed (between steps, never mid tool call).
-func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Message, maxSteps int, stopOnRevoke bool) (string, []llm.Message, llm.Usage, error) {
+// runWorker drives one LLM tool loop. The latest transcript is persisted
+// after every model response and every tool result, so a crash preserves the
+// operations that already happened.
+func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Message, maxSteps int) (string, []llm.Message, llm.Usage, error) {
 	tools, handlers := m.workerTools(tr)
 	var usage llm.Usage
 	last := ""
 	for step := 0; maxSteps <= 0 || step < maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
+			m.persistRunProgress(tr, messages, usage)
 			return last, messages, usage, err
-		}
-		if stopOnRevoke && tr.isRevoked() {
-			return last, messages, usage, nil
 		}
 		if notes := tr.drainInterject(); len(notes) > 0 {
 			messages = append(messages, llm.UserText("[前台插话]\n"+strings.Join(notes, "\n")))
+			m.persistRunProgress(tr, messages, usage)
 		}
 		resp, err := m.worker.Complete(ctx, llm.Request{Messages: messages, Tools: tools})
 		if err != nil {
+			m.persistRunProgress(tr, messages, usage)
 			return last, messages, usage, err
 		}
 		usage = addUsage(usage, resp.Usage)
@@ -119,23 +117,12 @@ func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Mes
 			ReasoningContent: resp.ReasoningContent,
 			ToolCalls:        resp.ToolCalls,
 		})
+		m.persistRunProgress(tr, messages, usage)
 		if len(resp.ToolCalls) == 0 {
 			return resp.Content, messages, usage, nil
 		}
-		stop := false
-		for i, call := range resp.ToolCalls {
-			if stopOnRevoke && tr.isRevoked() {
-				// Every tool_call needs a result before the next request, even
-				// the ones we abandon because of the revoke.
-				for _, rest := range resp.ToolCalls[i:] {
-					messages = append(messages, llm.ToolResult(rest.ID, "任务已撤回，工具未执行。"))
-				}
-				stop = true
-				break
-			}
-			tr.toolStart()
+		for _, call := range resp.ToolCalls {
 			result, imageURL, err := m.execWorkerTool(ctx, tr, handlers, call)
-			tr.toolEnd()
 			if err != nil {
 				result = "工具执行失败: " + err.Error()
 			}
@@ -143,19 +130,31 @@ func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Mes
 			if imageURL != "" {
 				messages = append(messages, imageMessage(imageURL))
 			}
-			if stopOnRevoke && tr.isRevoked() {
-				for _, rest := range resp.ToolCalls[i+1:] {
-					messages = append(messages, llm.ToolResult(rest.ID, "任务已撤回，工具未执行。"))
-				}
-				stop = true
-				break
-			}
-		}
-		if stop {
-			return last, messages, usage, nil
+			m.persistRunProgress(tr, messages, usage)
 		}
 	}
+	m.persistRunProgress(tr, messages, usage)
 	return last, messages, usage, nil
+}
+
+// persistRunProgress writes the full current transcript after one worker
+// step. Progress is intentionally persisted using a fresh context so a
+// canceled execution context cannot prevent the final partial state from
+// reaching SQLite.
+func (m *Manager) persistRunProgress(tr *taskRun, messages []llm.Message, usage llm.Usage) {
+	if tr == nil || tr.runID == "" || m.store == nil {
+		return
+	}
+	body, err := json.Marshal(messages)
+	if err != nil {
+		m.log.Error("marshal worker progress", "task", tr.task.ID, "err", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := m.store.SaveAgentRunTranscript(ctx, tr.runID, string(body), usage.PromptTokens, usage.CompletionTokens); err != nil {
+		m.log.Error("persist worker progress", "task", tr.task.ID, "err", err)
+	}
 }
 
 func imageMessage(dataURL string) llm.Message {
@@ -220,9 +219,6 @@ func (m *Manager) execWorkerTool(ctx context.Context, tr *taskRun, handlers map[
 		answer, err := m.ask(tr, args.Question)
 		if err != nil {
 			return "", "", err
-		}
-		if answer == revokedAnswer {
-			return "任务已被撤回，停止当前工作并开始恢复原状。", "", nil
 		}
 		return "前台回答：" + answer, "", nil
 	case "web_search", "web_extract":

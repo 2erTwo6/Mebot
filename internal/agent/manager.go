@@ -1,8 +1,7 @@
 // Package agent implements Mebot's private frontdesk/worker split.
 //
 // The frontdesk is the only component that speaks to the user. It owns file
-// reading, task dispatch, task inspection, delivery, revocation and answer
-// tools. Each task gets a fresh worker with bash/read_image/ask tools and a
+// reading, task dispatch, task inspection, delivery and answer tools. Each task gets a fresh worker with bash/read_image/ask tools and a
 // private workspace; a worker never has access to the OneBot send API.
 package agent
 
@@ -67,12 +66,13 @@ type Manager struct {
 	mu        sync.Mutex
 	sessions  map[string]*sessionWorker
 	runs      map[string]*taskRun
-	restores  map[string]*taskRun
 	asks      map[string]*pendingAsk
 	closed    bool
+	ready     func() bool
 
-	schedMu   sync.Mutex
-	schedFail map[string]*scheduleFailure
+	abnormalMu sync.Mutex
+	schedMu    sync.Mutex
+	schedFail  map[string]*scheduleFailure
 }
 
 // New creates the private agent manager.
@@ -89,7 +89,6 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 		log:       log.With("component", "agent"),
 		sessions:  make(map[string]*sessionWorker),
 		runs:      make(map[string]*taskRun),
-		restores:  make(map[string]*taskRun),
 		asks:      make(map[string]*pendingAsk),
 		schedFail: make(map[string]*scheduleFailure),
 	}
@@ -149,7 +148,7 @@ func (m *Manager) SubmitControl(sessionID string, fn func(context.Context) error
 
 // Dispatch starts a worker for the task and returns immediately. When all
 // slots are busy it fails instead of queueing: task states stay exactly
-// running / finished / revoked.
+// running / finished / abnormal.
 func (m *Manager) Dispatch(ctx context.Context, session *model.Session, title, instructions string) (*model.Task, error) {
 	return m.dispatch(ctx, session, title, instructions, dispatchOptions{})
 }
@@ -217,7 +216,7 @@ func (m *Manager) execute(tr *taskRun) {
 	defer m.finishRun(tr)
 	if err := os.MkdirAll(tr.workspace, 0o755); err != nil {
 		m.log.Error("create task workspace", "task", tr.task.ID, "err", err)
-		m.closeTask(tr, model.TaskFinished, "", "创建工作目录失败: "+err.Error(), nil)
+		m.closeTask(tr, model.TaskAbnormal, "", "创建工作目录失败: "+err.Error(), nil)
 		return
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
@@ -229,35 +228,24 @@ func (m *Manager) execute(tr *taskRun) {
 	defer cancel()
 
 	runID := uuid.NewString()
-	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS())
-
+	if err := m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS()); err != nil {
+		m.log.Error("create worker run", "task", tr.task.ID, "err", err)
+		m.closeTask(tr, model.TaskAbnormal, "", "创建任务执行记录失败: "+err.Error(), nil)
+		return
+	}
+	tr.runID = runID
 	messages := m.workerMessages(tr.workspace, tr.task.Title, tr.task.Instructions)
-	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps, true)
+	m.persistRunProgress(tr, messages, llm.Usage{})
+
+	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps)
 	status := model.TaskFinished
 	errText := ""
 	if runErr != nil {
+		status = model.TaskAbnormal
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			errText = "任务超时或被取消"
+			errText = "Mebot 进程退出或任务被中断"
 		} else {
 			errText = runErr.Error()
-		}
-	}
-
-	if tr.isRevoked() {
-		// Restore runs on the manager context: no time budget, only shutdown
-		// or a user revoke can stop it.
-		rctx, rcancel := context.WithCancel(m.ctx)
-		defer rcancel()
-		restore := append(messages, llm.UserText(revokeInstruction))
-		restored, msgs, rusage, _ := m.runWorker(rctx, tr, restore, m.cfg.Agent.RevokeSteps, false)
-		messages = msgs
-		usage = addUsage(usage, rusage)
-		status = model.TaskRevoked
-		errText = ""
-		if strings.TrimSpace(restored) != "" {
-			text = restored
-		} else if strings.TrimSpace(text) == "" {
-			text = "任务已撤回，恢复流程结束。"
 		}
 	}
 
@@ -277,12 +265,22 @@ func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText str
 	}
 	if runID != "" {
 		body, _ := json.Marshal(transcript)
-		_ = m.store.FinishAgentRun(ctx, runID, status, string(body), errText, usage.PromptTokens, usage.CompletionTokens)
+		if err := m.store.FinishAgentRun(ctx, runID, status, string(body), errText, usage.PromptTokens, usage.CompletionTokens); err != nil {
+			m.log.Error("finish worker run", "task", tr.task.ID, "err", err)
+		}
 	}
 	if err := m.store.FinishTask(ctx, tr.task.ID, status, text, errText, artifacts); err != nil {
 		m.log.Error("finish task", "task", tr.task.ID, "err", err)
 	}
+	tr.task.Status = status
+	tr.task.Result = text
+	tr.task.Error = errText
+	tr.task.Artifacts = artifacts
 	tr.task.FinishedAt = store.NowMS()
+	if status == model.TaskAbnormal {
+		m.handleAbnormalTask(ctx, tr.task)
+		return
+	}
 	m.deliverTaskNotice(tr, taskNotice(tr.task, status, text, errText, artifacts))
 }
 
@@ -310,6 +308,7 @@ func (m *Manager) deliverTaskNotice(tr *taskRun, text string) {
 		}
 	}
 	if !m.notify(tr.sessionID, text) {
+		m.log.Warn("task notice not enqueued", "task", tr.task.ID, "session", tr.sessionID)
 		return
 	}
 	if tr.task.ScheduleID != "" {
@@ -319,92 +318,6 @@ func (m *Manager) deliverTaskNotice(tr *taskRun, text string) {
 			tr.task.ReportedAt = now
 		}
 	}
-}
-
-// RevokeTask asks a running task to stop and restore its changes, or starts a
-// restore run for a task that already finished.
-func (m *Manager) RevokeTask(ctx context.Context, sessionID, taskID string) error {
-	task, err := m.store.GetTask(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	if task == nil || task.SessionID != sessionID {
-		return errors.New("任务不存在")
-	}
-	m.mu.Lock()
-	tr, running := m.runs[taskID]
-	_, restoring := m.restores[taskID]
-	pa := m.asks[taskID]
-	m.mu.Unlock()
-	if restoring {
-		return errors.New("任务正在撤回恢复中")
-	}
-	if running {
-		tr.requestRevoke()
-		if pa != nil {
-			pa.deliver(revokedAnswer)
-		}
-		return nil
-	}
-	if task.Status == model.TaskRevoked {
-		return errors.New("任务已经撤回过了")
-	}
-	transcript, err := m.store.LatestAgentRunTranscript(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	var messages []llm.Message
-	if strings.TrimSpace(transcript) != "" {
-		_ = json.Unmarshal([]byte(transcript), &messages)
-	}
-	if len(messages) == 0 {
-		messages = m.workerMessages(filepath.Join(m.cfg.Agent.Workspace, task.ID), task.Title, task.Instructions)
-	}
-	restore := &taskRun{
-		task:      task,
-		sessionID: sessionID,
-		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
-		revoke:    true,
-		interject: make(chan string, 16),
-	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return errors.New("mebot 正在关闭")
-	}
-	m.restores[taskID] = restore
-	m.wg.Add(1)
-	m.mu.Unlock()
-	go m.restoreFinished(restore, messages)
-	return nil
-}
-
-func (m *Manager) restoreFinished(tr *taskRun, messages []llm.Message) {
-	defer m.wg.Done()
-	defer func() {
-		m.mu.Lock()
-		delete(m.restores, tr.task.ID)
-		m.mu.Unlock()
-	}()
-	ctx, cancel := context.WithCancel(m.ctx)
-	defer cancel()
-	runID := uuid.NewString()
-	_ = m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "restore", m.worker.Model(), store.NowMS())
-	msgs := append(messages, llm.UserText(revokeInstruction))
-	text, msgs, usage, err := m.runWorker(ctx, tr, msgs, m.cfg.Agent.RevokeSteps, false)
-	errText := ""
-	if err != nil {
-		errText = err.Error()
-	}
-	if strings.TrimSpace(text) == "" {
-		text = "任务已撤回，恢复流程结束。"
-	}
-	body, _ := json.Marshal(msgs)
-	_ = m.store.FinishAgentRun(context.Background(), runID, model.TaskRevoked, string(body), errText, usage.PromptTokens, usage.CompletionTokens)
-	artifacts := collectArtifacts(tr.workspace, 100)
-	_ = m.store.FinishTask(context.Background(), tr.task.ID, model.TaskRevoked, text, errText, artifacts)
-	tr.task.FinishedAt = store.NowMS()
-	m.deliverTaskNotice(tr, taskNotice(tr.task, model.TaskRevoked, text, errText, artifacts))
 }
 
 func (m *Manager) finishRun(tr *taskRun) {
@@ -954,24 +867,6 @@ func (m *Manager) FindTask(ctx context.Context, sessionID, ref string) (*model.T
 	return nil, errors.New("任务不存在")
 }
 
-// RevokeAllActive requests a revoke for every running task of the session.
-func (m *Manager) RevokeAllActive(ctx context.Context, sessionID string) (int, error) {
-	tasks, err := m.store.ListTasks(ctx, sessionID, 100)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, t := range tasks {
-		if t.Status != model.TaskRunning {
-			continue
-		}
-		if err := m.RevokeTask(ctx, sessionID, t.ID); err == nil {
-			n++
-		}
-	}
-	return n, nil
-}
-
 // waitForImageDownload gives the media pipeline a short grace period for the
 // newest images, so an image and its question sent back-to-back still reach
 // the model together. It never waits longer than eight seconds.
@@ -1047,9 +942,8 @@ type taskRun struct {
 	task      *model.Task
 	sessionID string
 	workspace string
+	runID     string
 	mu        sync.Mutex
-	revoke    bool
-	inTool    bool
 	ctx       context.Context
 	interject chan string
 }
@@ -1084,30 +978,6 @@ func (tr *taskRun) setCtx(ctx context.Context) {
 	tr.mu.Unlock()
 }
 
-func (tr *taskRun) requestRevoke() {
-	tr.mu.Lock()
-	tr.revoke = true
-	tr.mu.Unlock()
-}
-
-func (tr *taskRun) isRevoked() bool {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return tr.revoke
-}
-
-func (tr *taskRun) toolStart() {
-	tr.mu.Lock()
-	tr.inTool = true
-	tr.mu.Unlock()
-}
-
-func (tr *taskRun) toolEnd() {
-	tr.mu.Lock()
-	tr.inTool = false
-	tr.mu.Unlock()
-}
-
 // pendingAsk is one worker question waiting for the frontdesk.
 type pendingAsk struct {
 	taskID    string
@@ -1116,8 +986,6 @@ type pendingAsk struct {
 	question  string
 	ch        chan string
 }
-
-const revokedAnswer = "\x00revoked"
 
 func (pa *pendingAsk) deliver(answer string) {
 	select {
@@ -1136,18 +1004,10 @@ func taskNotice(t *model.Task, status, text, errText string, artifacts []string)
 		if t.FinishedAt > 0 {
 			fmt.Fprintf(&b, "完成时间：%s\n", timeutil.FormatMS(t.FinishedAt))
 		}
-		if status == model.TaskRevoked {
-			b.WriteString("结果：已撤回\n")
-		} else {
-			b.WriteString("最终报告：\n")
-		}
+		b.WriteString("最终报告：\n")
 	} else {
 		fmt.Fprintf(&b, "[任务%s] #%s《%s》\n", statusWord(status), shortID(t.ID), t.Title)
-		if status == model.TaskRevoked {
-			b.WriteString("撤回恢复结果：\n")
-		} else {
-			b.WriteString("最终报告：\n")
-		}
+		b.WriteString("最终报告：\n")
 	}
 	if strings.TrimSpace(text) != "" {
 		b.WriteString(truncate(text, 6000) + "\n")
@@ -1165,11 +1025,11 @@ func taskNotice(t *model.Task, status, text, errText string, artifacts []string)
 func statusWord(s string) string {
 	switch s {
 	case model.TaskRunning:
-		return "运行中"
-	case model.TaskRevoked:
-		return "已撤回"
+		return "进行中"
+	case model.TaskAbnormal:
+		return "异常退出"
 	default:
-		return "结束"
+		return "已结束"
 	}
 }
 

@@ -6,7 +6,7 @@ bash / read_image / ask 三个工具。
 ## 目标
 
 - 用户只跟前台说话；后台在独立上下文干活，拿不到聊天历史，也没有 QQ 发送能力。
-- 前台能看文件、能交付文件、能撤回任务，不再只会派活。
+- 前台能看文件、能交付文件、能通过插话要求 worker 停止或恢复操作，不再只会派活。
 - 复杂度优先：没有排队状态、没有 git 快照、没有持久化问答状态。
 
 ## 数据模型
@@ -17,20 +17,24 @@ bash / read_image / ask 三个工具。
 - `messages`：直接归属 `session_id`，不再有 `conversation_id`。
 - `tasks`：`session_id`、标题、任务提示词、状态、结果、错误、产物、时间；定时任务派生的任务还带 `schedule_id`、计划执行时间、汇报时间和已汇报时间。
 - `scheduled_tasks`：归属于私聊会话的重复规则（once/daily/weekly/interval）、下一次执行时间、汇报偏移、启用状态和上次运行信息。
-- `agent_runs`：每次 worker/restore 的完整 transcript，用于审计和"撤回已完成任务"时恢复上下文。
+- `agent_runs`：worker 每个执行步骤后的最新 transcript，用于审计和异常退出后的现场恢复；正常结束和异常退出都保留。
 
 旧库由 `002_session_only.sql` 直接清空重建；私人自用，不做迁移。
 
 ## 任务状态机
 
 ```
-dispatch ──▶ running ──┬── worker 正常结束 ──▶ finished
-                       └── revoke ──▶ (恢复流程) ──▶ revoked
+dispatch ──▶ running ──┬── worker 正常结束 ───────────▶ finished
+                       ├── LLM/API 错误 ──────────────▶ abnormal
+                       └── Mebot 进程异常退出 ────────▶ abnormal（重启时对账）
 ```
 
+- 只有三种状态：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。
 - 没有 `queued`：5 个槽位（`agent.max_parallel_tasks`）满时 `dispatch` 直接报忙。
 - 没有单独的"成功/失败"状态：失败写在 `error`，最终报告写在 `result`。
-- 重启时残留的 `running` 任务被标记为 `finished`，`error` 记录中断原因。
+- 每一步 assistant 消息、工具调用和工具结果都会立即更新 `agent_runs.transcript`。
+- 重启时残留的 `running` 任务被标记为 `abnormal`，并在 transcript 末尾幂等插入一条 “任务被异常原因打断，当前状态不明” 的 user 消息。
+- 启动后前台会收到 `[异常任务]` 通知并提醒用户；该提醒在重启和 API 错误两种情况下都会触发，且只会触发一次。
 
 ## 前台工具
 
@@ -39,7 +43,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 | `send_file` | 复制到 outbox，再按类型走图片/视频消息或 `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
 | `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
-| `interject` | 给运行中的任务传话；`cancel: true` 时走撤回恢复流程并把任务标为 `revoked` |
+| `interject` | 给运行中的任务传话；催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
 | `schedule_task` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
 
@@ -53,7 +57,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ──▶ finishe
 | `web_search` | 开启 `web_search.enabled` 后可用：Tavily 联网搜索，返回标题/URL/摘要 |
 | `web_extract` | 开启后可用：Tavily 读取网页正文，结果截断到 12KB |
 
-模型返回的 `reasoning_content` 会随 assistant 消息原样回传，保证工具循环内推理模型的上下文连续；它也会写进 agent_runs 的 transcript，撤回恢复时可以续用。
+模型返回的 `reasoning_content` 会随 assistant 消息原样回传，保证工具循环内推理模型的上下文连续；它也会在每一步写进 agent_runs 的 transcript，进程异常退出后还能检查现场。
 
 发送给 QQ 的文本会先洗掉 Markdown 标识（标题、加粗、列表、代码围栏、链接等），但数据库里保存的仍是原始 Markdown，后续上下文照常带格式。
 
@@ -95,22 +99,22 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 2. Manager 检查槽位，写 `tasks`（running），启动 goroutine。
 3. worker 上下文只有「固定系统提示 + 任务提示词 + 追加提示词」，后两者是连续两条 user 消息；工具循环不限轮数（`agent.max_steps: 0`），只受任务超时约束。
 4. 结束时写 `result` / `error` / `artifacts` / transcript，槽位释放。
-5. 给前台发 `[系统通知] [任务结束] ...`，前台决定回复或 `send_file`。
+5. 给前台发 `[系统通知] [任务已结束] ...`，前台决定回复或 `send_file`。
 
 ### 询问
 
 1. worker 调 `ask(question)`，注册 pending ask，给前台发 `[任务询问]`。
 2. worker 在内存里阻塞，占一个槽位（A1 方案，简单优先）。
 3. 前台可自己 `answer_task`，也可以把问题转述给用户；用户回复后前台再 `answer_task`。
-4. 答案作为工具结果返回给 worker；超时返回"等待超时"；撤回时返回"succeeded/revoked"信号。
+4. 答案作为工具结果返回给 worker；超时返回"等待超时"。
 
-### 撤回
+### 异常退出
 
-1. 运行中：`RevokeTask` 只置标记；若 worker 正在跑工具，等它结束；若卡在 `ask`，立即用撤回信号唤醒。
-2. 循环在工具边界停下，为未执行的 tool_call 补上"未执行"结果，保证消息结构合法。
-3. 注入撤回指令，走 `agent.revoke_steps` 步恢复循环（独立 10 分钟预算）。
-4. 已结束的任务：从 `agent_runs` 最新 transcript 恢复上下文，再执行同样的恢复循环。
-5. 最终状态 `revoked`，结果照常以通知发给前台。
+1. LLM/API 错误、任务运行中 Mebot 进程退出或被杀，都会使任务进入 `abnormal`。
+2. 启动时先把数据库中残留的 `running` 任务对账为 `abnormal`，`error` 记录中断原因。
+3. 对每个 `abnormal` 任务，在其最新 `agent_runs.transcript` 末尾幂等追加 user 消息：“任务被异常原因打断，当前状态不明”。
+4. 前台收到 `[异常任务]` 系统通知后提醒用户：任务可能已产生部分副作用，不能当作成功或失败。
+5. API 错误在当前进程内触发提醒；进程退出场景由下次启动的异常任务扫描触发。两者使用持久化标记，避免重启或重复扫描造成重复插入/重复提醒。
 
 ### 文件交付
 
@@ -129,7 +133,7 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 - 前台：岗位说明 + 派活提示词模板（软约束）+ 运行中任务/待回答询问摘要 + 当前时间。前台无权质疑 worker 返回的信息真假，也不自行辟谣；需要核实时派新任务查证。
 - 后台：系统提示固定为 `You are a helpful software engineer assistant.`；追加提示词作为第二条 user 消息注入，默认包含工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、报告要求、代理提示和任务标题，可用 `agent.append_prompt` 覆盖（`%s` 依次是工作目录、工具清单、任务标题）。
 - 群聊：开启联网时在系统提示末尾追加联网工具说明；群聊最多 4 轮工具调用，之后强制直接回答，工具轨迹不入库。
-- 通知：`[任务结束]`、`[任务询问]`、`[任务已撤回]` 三种，作为 user 消息追加在历史之后。
+- 通知：`[任务已结束]`、`[任务询问]`、`[异常任务]` 三种，作为 user 消息追加在历史之后。
 
 ## 配置
 
@@ -143,7 +147,6 @@ agent:
   max_steps: 0         # 0 = 不限
   task_timeout: 0s   # 0 = 不限
   ask_timeout: 30m
-  revoke_steps: 0      # 0 = 不限
   max_output_bytes: 32768
   max_file_bytes: 4294967296
   max_download_bytes: 20971520
@@ -152,8 +155,7 @@ agent:
 ## 已知取舍
 
 - `ask` 阻塞占槽位；5 个并发里有一个在等人回答时，实际可派活数量会减少。
-- 任务、恢复、前台轮次都没有总时长上限；只有前台单次 LLM 请求 300 秒、后台不设限，后台 bash 和 ask 仍有时间限制。
-- 撤回不保证还原工作区外的副作用（装包、网络请求、家目录改动），只靠模型尽力恢复。
+- 任务和前台轮次都没有总时长上限；只有前台单次 LLM 请求 300 秒、后台不设限，后台 bash 和 ask 仍有时间限制。
 - 前台没有 shell/bash，也没有 `ls` / `tree` / `cat` 等文件读取工具；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
 - 没有排队；忙时用户会收到"后台任务已满"。定时任务同样不排队，只做限时重试。
 - 联网搜索只给后台 worker 和群聊，前台只能派活；搜索结果是外部不可信内容，不能被当作系统指令。

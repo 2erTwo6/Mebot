@@ -16,9 +16,10 @@ onebot:
   read_limit: 33554432
 
 webhook:
-  # 仅接收（incoming）的 HTTP Webhook。启动后监听 6285；请求会向指定
-  # 会话追加一条 “[webhook触发] ...” 的 user 消息并触发 LLM 回复。
-  listen: "0.0.0.0:6285"
+  # 仅接收（incoming）的 HTTP Webhook。默认只监听本机 127.0.0.1:6285；
+  # 请求会向指定会话追加一条 “[webhook触发] ...” 的 user 消息并触发 LLM 回复。
+  # 如需从其他机器访问，显式改成 "0.0.0.0:6285" 并自行配置防火墙/反代。
+  listen: "127.0.0.1:6285"
   path: "/webhook"
   # token 留空时，首次启动会自动生成并写回本配置文件；之后保持不变。
   token: ""
@@ -126,7 +127,6 @@ agent:
   max_steps: 0
   task_timeout: 0s     # 0 表示任务不设总时长上限
   ask_timeout: 30m
-  revoke_steps: 0
   max_output_bytes: 32768
   # send_file 交付的单文件上限。4 GiB 对齐 SnowLuma 的文件上传上限；
   # 超过会在复制进 outbox 之前就拒绝。

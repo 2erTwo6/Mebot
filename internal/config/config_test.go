@@ -253,7 +253,7 @@ func TestLoadGeneratesAndPersistsWebhookToken(t *testing.T) {
 	if len(cfg.Webhook.Token) != 64 {
 		t.Fatalf("webhook token = %q, want 64 hex characters", cfg.Webhook.Token)
 	}
-	if cfg.Webhook.Listen != "0.0.0.0:6285" || cfg.Webhook.Path != "/webhook" {
+	if cfg.Webhook.Listen != "127.0.0.1:6285" || cfg.Webhook.Path != "/webhook" {
 		t.Fatalf("webhook defaults = %#v", cfg.Webhook)
 	}
 	raw, err := os.ReadFile(path)

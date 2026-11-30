@@ -286,7 +286,7 @@ func (s *Store) CountMessages(ctx context.Context, sessionID string) (int64, err
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace`
+const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace, recalled_at`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
@@ -296,7 +296,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 		content    string
 	)
 	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName,
-		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace)
+		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace, &v.RecalledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -415,6 +415,21 @@ func (s *Store) UpdateMessagePlatformID(ctx context.Context, messageID, platform
 func (s *Store) SetMessageContextTrace(ctx context.Context, messageID int64, trace string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE messages SET context_trace = ? WHERE id = ?`, trace, messageID)
 	return err
+}
+
+// MarkMessageRecalled marks the platform message as recalled. The original
+// content is retained so the conversation keeps its history, while prompts
+// can annotate it as no longer available.
+func (s *Store) MarkMessageRecalled(ctx context.Context, sessionID string, platformMessageID int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages
+		SET recalled_at = ?
+		WHERE session_id = ? AND platform_message_id = ? AND recalled_at = 0`,
+		NowMS(), sessionID, platformMessageID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) GetMessage(ctx context.Context, id int64) (*model.Message, error) {
@@ -713,14 +728,14 @@ func (s *Store) ListImagesByIDs(ctx context.Context, ids []string) (map[string]m
 
 const taskColumns = `id, session_id, title, instructions, status, result, error, artifacts,
 	schedule_id, scheduled_for, report_at, reported_at,
-	created_at, started_at, finished_at`
+	created_at, started_at, finished_at, interruption_notice_at, abnormal_notified_at`
 
 func scanTask(row interface{ Scan(...any) error }) (*model.Task, error) {
 	var v model.Task
 	var artifacts string
 	err := row.Scan(&v.ID, &v.SessionID, &v.Title, &v.Instructions, &v.Status,
 		&v.Result, &v.Error, &artifacts, &v.ScheduleID, &v.ScheduledFor, &v.ReportAt, &v.ReportedAt,
-		&v.CreatedAt, &v.StartedAt, &v.FinishedAt)
+		&v.CreatedAt, &v.StartedAt, &v.FinishedAt, &v.InterruptionNoticeAt, &v.AbnormalNotifiedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -809,7 +824,7 @@ func (s *Store) ListDueTaskReports(ctx context.Context, now int64, limit int) ([
 	return out, rows.Err()
 }
 
-// ListTasks returns running tasks first, then the newest finished/revoked ones.
+// ListTasks returns running tasks first, then the newest finished/abnormal ones.
 func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]model.Task, error) {
 	if limit <= 0 {
 		limit = 5
@@ -838,14 +853,54 @@ func (s *Store) CountRunningTasks(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// MarkRunningTasksInterrupted is called at startup: worker goroutines do not
-// survive a restart, so tasks that were running are closed with an error.
-func (s *Store) MarkRunningTasksInterrupted(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'finished', error = 'mebot restarted before the task finished', finished_at = ? WHERE status = 'running'`, NowMS())
+// MarkRunningTasksAbnormal is called at startup: worker goroutines do not
+// survive a restart, so tasks that were running are marked abnormal rather
+// than being reported as successful/failed worker runs.
+func (s *Store) MarkRunningTasksAbnormal(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'abnormal', error = 'Mebot exited while the task was running', finished_at = ? WHERE status = 'running'`, NowMS())
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// ListAbnormalTasks returns all abnormal tasks, oldest first.
+func (s *Store) ListAbnormalTasks(ctx context.Context) ([]model.Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE status = 'abnormal' ORDER BY finished_at, rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// MarkTaskInterruptionNotice records that the abnormal-task context message
+// has been appended exactly once.
+func (s *Store) MarkTaskInterruptionNotice(ctx context.Context, id string, at int64) error {
+	if at == 0 {
+		at = NowMS()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET interruption_notice_at = ? WHERE id = ?`, at, id)
+	return err
+}
+
+// MarkTaskAbnormalNotified records that the frontdesk has received the
+// abnormal-task reminder. Scheduled tasks also mark their final report as
+// delivered so the normal report loop does not send a duplicate.
+func (s *Store) MarkTaskAbnormalNotified(ctx context.Context, id string, at int64) error {
+	if at == 0 {
+		at = NowMS()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET abnormal_notified_at = ?, reported_at = CASE WHEN schedule_id <> '' THEN ? ELSE reported_at END WHERE id = ?`, at, at, id)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,14 +1059,22 @@ func (s *Store) FinishAgentRun(ctx context.Context, id, status, transcript, errT
 	return err
 }
 
-// LatestAgentRunTranscript returns the newest stored transcript for a task.
-func (s *Store) LatestAgentRunTranscript(ctx context.Context, taskID string) (string, error) {
-	var transcript string
-	err := s.db.QueryRowContext(ctx, `SELECT transcript FROM agent_runs WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, taskID).Scan(&transcript)
+// SaveAgentRunTranscript persists the latest worker transcript after each
+// model/tool step so a process exit cannot leave the task with only an empty
+// or stale in-memory history.
+func (s *Store) SaveAgentRunTranscript(ctx context.Context, id, transcript string, in, out int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_runs SET transcript = ?, input_tokens = ?, output_tokens = ? WHERE id = ?`,
+		transcript, in, out, id)
+	return err
+}
+
+// LatestAgentRun returns the newest run id and transcript for a task.
+func (s *Store) LatestAgentRun(ctx context.Context, taskID string) (id, transcript string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT id, transcript FROM agent_runs WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, taskID).Scan(&id, &transcript)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	return transcript, err
+	return id, transcript, err
 }
 
 // AddBashCall records one worker bash invocation.

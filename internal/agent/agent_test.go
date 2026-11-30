@@ -147,7 +147,6 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 			Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 5,
 			TaskTimeout: config.Duration(10 * time.Second), AskTimeout: config.Duration(5 * time.Second),
-			RevokeSteps:    2,
 			MaxOutputBytes: 4096, MaxFileBytes: 1 << 20,
 		},
 		LLM: config.LLMConfig{
@@ -197,7 +196,7 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 				if msg.Role == "user" && strings.Contains(text, "帮我查三篇 Go 资料") {
 					trace = msg.ContextTrace
 				}
-				if msg.Role == "user" && strings.Contains(text, "[系统通知]") && strings.Contains(text, "[任务结束]") {
+				if msg.Role == "user" && strings.Contains(text, "[系统通知]") && strings.Contains(text, "[任务已结束]") {
 					noticePersisted = true
 				}
 				if msg.Role == "assistant" && strings.Contains(text, "任务完成：查到三篇资料") {
@@ -237,7 +236,7 @@ func TestBusyDispatchFails(t *testing.T) {
 		Agent: config.AgentConfig{
 			Workspace: t.TempDir(), Outbox: t.TempDir(), OutboxMount: "/outbox",
 			MaxParallelTasks: 1, MaxSteps: 2, TaskTimeout: config.Duration(10 * time.Second),
-			AskTimeout: config.Duration(5 * time.Second), RevokeSteps: 1,
+			AskTimeout:     config.Duration(5 * time.Second),
 			MaxOutputBytes: 1024, MaxFileBytes: 1 << 20,
 		},
 	}
@@ -304,12 +303,19 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 		"无权质疑后台 worker",
 		"不要自行辟谣",
 		"派新的后台任务去查证",
+		"Mebot 扩展开发指南",
+		"mebot-extension-skills.md",
+		"先定位并读取当前部署",
+		"systemd unit",
+		"不要要求用户提供路径",
+		"收到「[异常任务]」通知",
+		"异常退出、当前状态不明",
 	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("frontdesk system missing %q: %q", want, system)
 		}
 	}
-	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…", "不要试图读取 Mebot 的数据库"} {
+	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…", "不要试图读取 Mebot 的数据库", "/root/mebot/mebot-extension-skills.md"} {
 		if strings.Contains(system, unwanted) {
 			t.Fatalf("frontdesk system should not contain planning template %q: %q", unwanted, system)
 		}
@@ -344,6 +350,11 @@ func TestFrontdeskToolsDoNotExposeShellOrFileReads(t *testing.T) {
 		case "schedule_task":
 			if !strings.Contains(tool.Function.Description, "到点自动拉起后台 worker") {
 				t.Fatalf("schedule_task description changed unexpectedly: %q", tool.Function.Description)
+			}
+		case "interject":
+			schema := string(tool.Function.Parameters)
+			if strings.Contains(schema, "cancel") || !strings.Contains(schema, `"message"`) {
+				t.Fatalf("interject must only carry task_id/message: %s", schema)
 			}
 		}
 	}

@@ -53,6 +53,7 @@ func (m *Manager) schedulerTick(now time.Time) {
 	}
 	m.runDueSchedules(now)
 	m.deliverDueReports(now)
+	m.ReconcileAbnormalTasks(m.schedulerContext())
 }
 
 func (m *Manager) schedulerContext() context.Context {

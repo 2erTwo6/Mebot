@@ -81,7 +81,10 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 		// Self echoes are ignored: Mebot records its own sends from action
 		// responses, which avoids duplicate triggers.
 		return
-	case "notice", "request":
+	case "notice":
+		a.handleNotice(ctx, ev)
+		return
+	case "request":
 		return
 	default:
 		return
@@ -96,6 +99,29 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 		a.handleGroup(ctx, p)
 	case model.ChatPrivate:
 		a.handlePrivate(ctx, p)
+	}
+}
+
+// handleNotice applies state-changing platform notices. Recalls are kept in
+// history and annotated rather than deleting the original message.
+func (a *App) handleNotice(ctx context.Context, ev *onebot.Event) {
+	if ev.NoticeType != "group_recall" {
+		return
+	}
+	groupID := int64(ev.GroupID)
+	messageID := int64(ev.MessageID)
+	if groupID == 0 || messageID == 0 || !a.cfg.GroupAllowed(groupID) {
+		return
+	}
+	sessionID := fmt.Sprintf("qq:group:%d", groupID)
+	marked, err := a.store.MarkMessageRecalled(ctx, sessionID, messageID)
+	if err != nil {
+		a.log.Error("mark recalled message", "group_id", groupID, "message_id", messageID, "err", err)
+		return
+	}
+	if marked {
+		a.log.Info("group message recalled", "group_id", groupID, "message_id", messageID,
+			"user_id", int64(ev.UserID), "operator_id", int64(ev.OperatorID))
 	}
 }
 
@@ -362,27 +388,6 @@ func (a *App) handlePrivateCommand(ctx context.Context, p *onebot.Parsed, sessio
 			a.sendPrivate(cctx, session.PeerID, fmt.Sprintf("已清空私聊历史（删除 %d 条消息）。", n))
 			return nil
 		})
-	case "cancel":
-		taskID := strings.TrimSpace(args)
-		if taskID == "" {
-			n, err := a.agent.RevokeAllActive(ctx, session.ID)
-			if err != nil {
-				a.sendPrivate(ctx, session.PeerID, "取消失败："+err.Error())
-			} else {
-				a.sendPrivate(ctx, session.PeerID, fmt.Sprintf("已请求撤回 %d 个任务。", n))
-			}
-			return true
-		}
-		t, err := a.agent.FindTask(ctx, session.ID, taskID)
-		if err != nil {
-			a.sendPrivate(ctx, session.PeerID, "找不到任务。")
-			return true
-		}
-		if err := a.agent.RevokeTask(ctx, session.ID, t.ID); err != nil {
-			a.sendPrivate(ctx, session.PeerID, "撤回失败："+err.Error())
-		} else {
-			a.sendPrivate(ctx, session.PeerID, "已请求撤回任务 #"+shortID(t.ID))
-		}
 	case "tasks":
 		a.listTasks(ctx, session)
 	case "schedules":
@@ -434,11 +439,11 @@ func (a *App) listSchedules(ctx context.Context, session *model.Session) {
 func taskStatusWord(s string) string {
 	switch s {
 	case model.TaskRunning:
-		return "运行中"
-	case model.TaskRevoked:
-		return "已撤回"
+		return "进行中"
+	case model.TaskAbnormal:
+		return "异常退出"
 	default:
-		return "结束"
+		return "已结束"
 	}
 }
 
@@ -534,7 +539,6 @@ const groupHelp = `群聊命令（仅主人）：
 
 const privateHelp = `私聊命令：
 /clear            清空私聊历史
-/cancel [任务id]  撤回任务；省略则撤回全部运行中的任务
 /tasks            查看任务
 /schedules        查看定时任务
 /status           查看运行状态

@@ -222,8 +222,10 @@ type AgentConfig struct {
 	MaxSteps         int      `yaml:"max_steps"`
 	TaskTimeout      Duration `yaml:"task_timeout"`
 	AskTimeout       Duration `yaml:"ask_timeout"`
-	RevokeSteps      int      `yaml:"revoke_steps"`
-	MaxOutputBytes   int      `yaml:"max_output_bytes"`
+	// RevokeSteps is accepted for backward compatibility with older configs.
+	// Revoke/restore runs no longer exist; interject is the sole control path.
+	RevokeSteps    int `yaml:"revoke_steps"`
+	MaxOutputBytes int `yaml:"max_output_bytes"`
 	// MaxFileBytes caps send_file delivery. The default matches the protocol
 	// side's 4 GiB upload ceiling.
 	MaxFileBytes int64 `yaml:"max_file_bytes"`
@@ -417,7 +419,7 @@ func defaults() *Config {
 			},
 		},
 		Webhook: WebhookConfig{
-			Listen: "0.0.0.0:6285",
+			Listen: "127.0.0.1:6285",
 			Path:   "/webhook",
 		},
 		WebSearch: WebSearchConfig{
@@ -438,7 +440,6 @@ func defaults() *Config {
 			MaxSteps:         0,
 			TaskTimeout:      0,
 			AskTimeout:       Duration(30 * time.Minute),
-			RevokeSteps:      0,
 			MaxOutputBytes:   32768,
 			MaxFileBytes:     DefaultMaxFileBytes,
 			MaxDownloadBytes: DefaultMaxDownloadBytes,
@@ -538,9 +539,6 @@ func (c *Config) Validate() error {
 	if c.Agent.AskTimeout <= 0 {
 		c.Agent.AskTimeout = Duration(30 * time.Minute)
 	}
-	if c.Agent.RevokeSteps < 0 {
-		c.Agent.RevokeSteps = 0
-	}
 	if c.Agent.MaxOutputBytes <= 0 {
 		c.Agent.MaxOutputBytes = 32768
 	}
@@ -587,7 +585,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("web_search.api_key is required when web_search.enabled is true")
 	}
 	if strings.TrimSpace(c.Webhook.Listen) == "" {
-		c.Webhook.Listen = "0.0.0.0:6285"
+		c.Webhook.Listen = "127.0.0.1:6285"
 	}
 	if strings.TrimSpace(c.Webhook.Path) == "" {
 		c.Webhook.Path = "/webhook"

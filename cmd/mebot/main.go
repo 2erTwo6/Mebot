@@ -16,6 +16,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/agent"
 	"github.com/2erTwo6/mebot/internal/app"
 	"github.com/2erTwo6/mebot/internal/config"
+	"github.com/2erTwo6/mebot/internal/extensiondocs"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/logging"
 	"github.com/2erTwo6/mebot/internal/media"
@@ -49,6 +50,13 @@ func main() {
 	}
 	slog.SetDefault(log)
 
+	skillsPath, err := extensiondocs.Ensure(cfg.ConfigDir)
+	if err != nil {
+		log.Error("extract extension development guide", "err", err)
+		os.Exit(1)
+	}
+	log.Info("extension development guide ready", "path", skillsPath)
+
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		log.Error("open database", "err", err)
@@ -59,10 +67,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if n, err := st.MarkRunningTasksInterrupted(ctx); err != nil {
-		log.Warn("mark interrupted tasks", "err", err)
+	if n, err := st.MarkRunningTasksAbnormal(ctx); err != nil {
+		log.Warn("mark abnormal tasks", "err", err)
 	} else if n > 0 {
-		log.Info("marked interrupted tasks", "count", n)
+		log.Info("marked previously running tasks abnormal", "count", n)
 	}
 	if err := st.ResetImagesInFlight(ctx); err != nil {
 		log.Warn("reset image jobs", "err", err)
@@ -81,6 +89,7 @@ func main() {
 	mediaPipeline.SetMessageFetcher(ob)
 	replyEngine := reply.New(st, cfg, groupLLM, ob, log)
 	agentManager := agent.New(st, cfg, orchestrator, workerLLM, ob, log)
+	agentManager.SetReadyCheck(ob.Connected)
 	if cfg.WebSearch.Enabled {
 		search := websearch.New(cfg.WebSearch, log)
 		replyEngine.SetWebSearch(search)
@@ -93,6 +102,7 @@ func main() {
 	mediaPipeline.Start(ctx)
 	replyEngine.Start(ctx)
 	agentManager.Start(ctx)
+	go agentManager.ReconcileAbnormalTasks(ctx)
 	appDone := make(chan struct{})
 	go func() {
 		defer close(appDone)

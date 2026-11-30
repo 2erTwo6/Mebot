@@ -83,6 +83,9 @@ type Message struct {
 	EventTime         int64
 	CreatedAt         int64
 	Raw               string
+	// RecalledAt is the Unix-millisecond time when the platform reported this
+	// message as recalled. It stays part of history but is marked in prompts.
+	RecalledAt int64
 	// Reasoning is the assistant turn's chain of thought. It is persisted for
 	// private chat only and echoed back to reasoning models on later requests.
 	Reasoning string
@@ -185,12 +188,12 @@ type ImageAsset struct {
 }
 
 // Task states for private worker tasks. A task is running while a worker holds
-// it, finished once the worker produced its final report (success or failure),
-// and revoked once a revoke/restore run has finished.
+// it, finished once the worker produced its final report, and abnormal when an
+// LLM/API failure or Mebot process exit interrupted it.
 const (
 	TaskRunning  = "running"
 	TaskFinished = "finished"
-	TaskRevoked  = "revoked"
+	TaskAbnormal = "abnormal"
 )
 
 // Task is one unit of work dispatched by the frontdesk agent to a worker.
@@ -213,6 +216,12 @@ type Task struct {
 	CreatedAt    int64
 	StartedAt    int64
 	FinishedAt   int64
+	// InterruptionNoticeAt is set once an abnormal task's transcript has been
+	// annotated with the "interrupted, state unknown" context message.
+	InterruptionNoticeAt int64
+	// AbnormalNotifiedAt is set once the frontdesk has been handed the abnormal
+	// task notice. Both flags make restart recovery idempotent.
+	AbnormalNotifiedAt int64
 }
 
 // ScheduledTask is a recurring rule owned by one private session. When NextRunAt

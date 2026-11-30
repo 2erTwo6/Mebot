@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"strconv"
 	"testing"
 
 	"github.com/2erTwo6/mebot/internal/model"
@@ -271,5 +273,119 @@ func TestScheduledTaskCRUDDueAndReport(t *testing.T) {
 	}
 	if got, _ := st.GetScheduledTask(ctx, "sched-1"); got != nil {
 		t.Fatalf("schedule not deleted: %#v", got)
+	}
+}
+
+func TestMarkMessageRecalled(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 9, "g")
+	pm := int64(101)
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
+		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	marked, err := st.MarkMessageRecalled(ctx, s.ID, pm)
+	if err != nil || !marked {
+		t.Fatalf("first mark: marked=%v err=%v", marked, err)
+	}
+	got, err := st.GetMessageByPlatformID(ctx, s.ID, pm)
+	if err != nil || got == nil || got.RecalledAt == 0 {
+		t.Fatalf("message after recall = %#v, err=%v", got, err)
+	}
+	marked, err = st.MarkMessageRecalled(ctx, s.ID, pm)
+	if err != nil || marked {
+		t.Fatalf("second mark: marked=%v err=%v", marked, err)
+	}
+}
+
+func TestTaskAbnormalStatusAndStartupReconcile(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	task := &model.Task{ID: "abnormal-task", SessionID: s.ID, Title: "t", Status: model.TaskRunning}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.MarkRunningTasksAbnormal(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("mark running abnormal: n=%d err=%v", n, err)
+	}
+	got, err := st.GetTask(ctx, task.ID)
+	if err != nil || got == nil || got.Status != model.TaskAbnormal || got.Error == "" {
+		t.Fatalf("task after reconcile = %#v err=%v", got, err)
+	}
+	list, err := st.ListAbnormalTasks(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != task.ID {
+		t.Fatalf("abnormal list = %#v err=%v", list, err)
+	}
+	if err := st.MarkTaskInterruptionNotice(ctx, task.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkTaskAbnormalNotified(ctx, task.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetTask(ctx, task.ID)
+	if got.InterruptionNoticeAt == 0 || got.AbnormalNotifiedAt == 0 {
+		t.Fatalf("abnormal flags = %#v", got)
+	}
+	// The new schema must reject the removed revoked status.
+	if err := st.FinishTask(ctx, task.ID, "revoked", "", "", nil); err == nil {
+		t.Fatal("revoked status should be rejected")
+	}
+}
+
+func TestMigration008RebuildsTasksAndMapsRevoked(t *testing.T) {
+	path := t.TempDir() + "/migration.db"
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`,
+		`CREATE TABLE sessions (id TEXT PRIMARY KEY)`,
+		`INSERT INTO sessions(id) VALUES('qq:private:42')`,
+		`CREATE TABLE tasks (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			title TEXT NOT NULL DEFAULT '',
+			instructions TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL CHECK (status IN ('running', 'finished', 'revoked')),
+			result TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '',
+			artifacts TEXT NOT NULL DEFAULT '[]',
+			created_at INTEGER NOT NULL,
+			started_at INTEGER NOT NULL DEFAULT 0,
+			finished_at INTEGER NOT NULL DEFAULT 0,
+			schedule_id TEXT NOT NULL DEFAULT '',
+			scheduled_for INTEGER NOT NULL DEFAULT 0,
+			report_at INTEGER NOT NULL DEFAULT 0,
+			reported_at INTEGER NOT NULL DEFAULT 0
+		)`,
+		`INSERT INTO tasks(id, session_id, title, status, created_at) VALUES('old-revoked', 'qq:private:42', 'x', 'revoked', 1)`,
+	}
+	for i := 1; i <= 7; i++ {
+		stmts = append(stmts, `INSERT INTO schema_migrations(version, applied_at) VALUES(`+strconv.Itoa(i)+`, 1)`)
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("prepare old db: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	task, err := st.GetTask(context.Background(), "old-revoked")
+	if err != nil || task == nil || task.Status != model.TaskFinished {
+		t.Fatalf("migrated task = %#v err=%v", task, err)
+	}
+	if err := st.FinishTask(context.Background(), task.ID, model.TaskAbnormal, "", "x", nil); err != nil {
+		t.Fatalf("abnormal status after migration: %v", err)
 	}
 }

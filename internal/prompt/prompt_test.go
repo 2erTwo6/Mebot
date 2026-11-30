@@ -404,3 +404,57 @@ func TestBuildPrivatePendingImageHasNoPath(t *testing.T) {
 		t.Fatalf("pending image prompt = %q", text)
 	}
 }
+
+func TestBuildGroupMentionInstruction(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "hi"}}}}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "@QQ号") || !strings.Contains(system, "真正的 @") {
+		t.Fatalf("system missing mention instruction: %q", system)
+	}
+}
+
+func TestBuildGroupQuoteInstructionAndMessageIDs(t *testing.T) {
+	userID := int64(12345)
+	assistantID := int64(67890)
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明",
+			PlatformMessageID: &userID,
+			Parts:             []model.Part{{Type: model.PartText, Text: "你好"}}},
+		{ID: 2, Role: "assistant", SenderName: "Mebot",
+			PlatformMessageID: &assistantID,
+			Parts:             []model.Part{{Type: model.PartText, Text: "你好呀"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "[引用:消息ID]") || !strings.Contains(system, "[消息ID:号码]") {
+		t.Fatalf("system missing quote instruction: %q", system)
+	}
+	userText, _ := out[1].Content.(string)
+	if !strings.Contains(userText, "[消息ID:12345]") {
+		t.Fatalf("user message missing message id: %q", userText)
+	}
+	assistantText, _ := out[2].Content.(string)
+	if !strings.Contains(assistantText, "[消息ID:67890]") {
+		t.Fatalf("assistant message missing message id: %q", assistantText)
+	}
+}
+
+func TestBuildGroupMarksRecalledMessages(t *testing.T) {
+	recalledID := int64(12345)
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明",
+			PlatformMessageID: &recalledID, RecalledAt: 1,
+			Parts: []model.Part{{Type: model.PartText, Text: "被撤回的话"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "带有 [已撤回] 标记的消息") {
+		t.Fatalf("system missing recall instruction: %q", system)
+	}
+	userText, _ := out[1].Content.(string)
+	if !strings.HasPrefix(userText, "[已撤回] ") || !strings.Contains(userText, "被撤回的话") {
+		t.Fatalf("recalled message not marked: %q", userText)
+	}
+}

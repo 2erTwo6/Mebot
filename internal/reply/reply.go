@@ -306,6 +306,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 
 func (w *groupWorker) send(text string, t *model.Trigger) bool {
 	display := format.StripMarkdown(text)
+	display, explicitQuoteID := parseQuotePrefix(display)
 	if strings.TrimSpace(display) == "" {
 		return true
 	}
@@ -314,13 +315,23 @@ func (w *groupWorker) send(text string, t *model.Trigger) bool {
 	sent := false
 	for i, part := range parts {
 		segments := make([]onebot.Segment, 0, 3)
-		if i == 0 && w.engine.cfg.Groups.Reply.Quote && t.TriggerMessageID != 0 {
-			segments = append(segments, onebot.Reply(t.TriggerMessageID))
+		if i == 0 {
+			// An explicit model-chosen quote takes precedence over the
+			// automatic "reply to trigger" behavior.
+			quoteID := int64(0)
+			if explicitQuoteID != 0 {
+				quoteID = explicitQuoteID
+			} else if w.engine.cfg.Groups.Reply.Quote {
+				quoteID = t.TriggerMessageID
+			}
+			if quoteID != 0 {
+				segments = append(segments, onebot.Reply(quoteID))
+			}
 		}
 		if i == 0 && w.engine.cfg.Groups.Reply.AtSender && t.SenderID != 0 {
 			segments = append(segments, onebot.At(t.SenderID), onebot.Text(" "))
 		}
-		segments = append(segments, onebot.Text(part))
+		segments = append(segments, parseMentionSegments(part)...)
 		msgID, err := w.engine.api.SendGroup(w.engine.ctx, w.groupID, segments)
 		if err != nil {
 			w.engine.log.Error("send group reply failed", "group_id", w.groupID, "err", err)

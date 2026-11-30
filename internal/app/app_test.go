@@ -17,6 +17,7 @@ import (
 	"github.com/2erTwo6/mebot/internal/config"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/media"
+	"github.com/2erTwo6/mebot/internal/model"
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/reply"
 	"github.com/2erTwo6/mebot/internal/store"
@@ -597,6 +598,10 @@ func TestPrivateBusyGuard(t *testing.T) {
 	if got := readText(); got != "回答" {
 		t.Fatalf("first reply = %q", got)
 	}
+	// SendPrivate returns after the reply is stored, but the session worker
+	// clears its busy flag immediately after that. Give that bookkeeping a
+	// moment before sending the next user turn.
+	time.Sleep(50 * time.Millisecond)
 
 	send(43, "第三条")
 	<-entered
@@ -625,5 +630,39 @@ func TestPrivateBusyGuard(t *testing.T) {
 	}
 	if users != 2 || assistants != 2 {
 		t.Fatalf("users=%d assistants=%d msgs=%#v", users, assistants, msgs)
+	}
+}
+
+func TestGroupRecallMarksStoredMessage(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg := &config.Config{Groups: config.GroupsConfig{Allow: []int64{123}}}
+	application := New(cfg, nil, st, nil, nil, nil, nil)
+
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 123, "测试群")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := int64(777)
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
+		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	application.handleNotice(ctx, &onebot.Event{
+		PostType:   "notice",
+		NoticeType: "group_recall",
+		GroupID:    123,
+		UserID:     42,
+		OperatorID: 42,
+		MessageID:  777,
+	})
+	got, err := st.GetMessageByPlatformID(ctx, s.ID, pm)
+	if err != nil || got == nil || got.RecalledAt == 0 {
+		t.Fatalf("message after recall = %#v, err=%v", got, err)
 	}
 }
