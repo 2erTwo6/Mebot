@@ -1,5 +1,5 @@
 // Package prompt renders Mebot's stored messages into OpenAI-compatible chat
-// contexts, including the image caption/original-image fallback rules.
+// contexts. Group images are caption-only; private images may use raw vision input.
 package prompt
 
 import (
@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/model"
@@ -18,29 +17,22 @@ import (
 
 // GroupOptions controls group prompt assembly.
 type GroupOptions struct {
-	BotName          string
-	Persona          string
-	GroupName        string
-	GroupID          int64
-	SelfID           int64
-	Now              time.Time
-	MaxMessages      int
-	SupportsVision   bool
-	MaxImages        int
-	AllowRemoteImage bool
-	Trigger          model.Trigger
-	Images           map[string]model.ImageAsset
-	Quotes           map[int64]model.Message
-	WebSearch        bool
+	BotName   string
+	Persona   string
+	GroupName string
+	GroupID   int64
+	SelfID    int64
+	Now       time.Time
+	Trigger   model.Trigger
+	Images    map[string]model.ImageAsset
+	Quotes    map[int64]model.Message
+	WebSearch bool
 }
 
 // BuildGroup renders a group conversation snapshot into chat messages.
 func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 	if opts.BotName == "" {
 		opts.BotName = "Mebot"
-	}
-	if opts.MaxImages <= 0 {
-		opts.MaxImages = 6
 	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
@@ -66,8 +58,6 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 	}
 
 	out := []llm.Message{llm.SystemText(system)}
-	allowedImages := recentImageBudget(messages, opts.Images, opts.SupportsVision, opts.AllowRemoteImage, opts.MaxImages, true)
-	imagesUsed := 0
 	for _, m := range messages {
 		role := m.Role
 		if role != "assistant" {
@@ -105,16 +95,7 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 			case model.PartFile:
 				text.WriteString(fileText(p))
 			case model.PartImage:
-				caption, imageURL, ok := resolveImage(p.ImageID, opts, &imagesUsed, allowedImages)
-				if caption != "" {
-					text.WriteString(caption)
-				}
-				if imageURL != "" && ok {
-					parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: imageURL, Detail: "auto"}})
-				}
-				if caption == "" && imageURL == "" {
-					text.WriteString("[图片: 加载中]")
-				}
+				text.WriteString(groupImageText(p.ImageID, opts.Images))
 			default:
 				if p.Text != "" {
 					text.WriteString(p.Text)
@@ -136,9 +117,6 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 	if hint != "" {
 		out = appendHint(out, hint)
 	}
-	if opts.MaxMessages > 0 && len(out) > opts.MaxMessages+1 {
-		out = append([]llm.Message{out[0]}, out[len(out)-opts.MaxMessages:]...)
-	}
 	return out
 }
 
@@ -156,14 +134,6 @@ func triggerHint(t model.Trigger, selfID int64) string {
 			hint = "消息命中了关键词"
 		}
 		return fmt.Sprintf("[系统提示：%s，请自然地接话；如果没必要说话，只输出 <silent/>。]", hint)
-	case model.TriggerSchedule:
-		hint := strings.TrimSpace(t.Hint)
-		if hint == "" {
-			hint = "这是预定的主动发言时间"
-		}
-		return "[系统提示：" + hint + "。结合群聊上下文自然地说一句；如果此刻不适合说话，只输出 <silent/>。]"
-	case model.TriggerIdle:
-		return "[系统提示：这是一次主动发言机会。结合群聊上下文，如果此刻适合说话就自然地说一句；如果不适合，只输出 <silent/>。]"
 	case model.TriggerManual:
 		return "[系统提示：你被手动唤醒，请结合上下文回复。]"
 	default:
@@ -173,16 +143,16 @@ func triggerHint(t model.Trigger, selfID int64) string {
 
 func quoteText(messageID int64, quotes map[int64]model.Message) string {
 	if messageID == 0 {
-		return "[引用消息]"
+		return model.UnavailablePlaceholder
 	}
 	q, ok := quotes[messageID]
 	if !ok {
-		return "[引用消息]"
+		return model.UnavailablePlaceholder
 	}
 	who := displayOr(q.SenderName, "群友")
-	text := truncateRunes(q.PlainText(), 120)
+	text := q.PlainText()
 	if text == "" {
-		text = "[非文本消息]"
+		text = model.UnavailablePlaceholder
 	}
 	if q.Role == "assistant" {
 		who = "你"
@@ -193,110 +163,18 @@ func quoteText(messageID int64, quotes map[int64]model.Message) string {
 	return fmt.Sprintf("[引用 %s: %s]", who, text)
 }
 
-// resolveImage applies the caption-first / original-image fallback rules.
-// allowed holds the newest image parts that may consume the per-request image
-// slots; older raw images become a "too many images" placeholder instead of
-// hiding the image the user just sent.
-func resolveImage(id string, opts GroupOptions, used *int, allowed map[string]bool) (caption string, imageURL string, appended bool) {
-	a, ok := lookupImageAsset(opts.Images, id)
-	if !ok {
-		return "", "", false
+// groupImageText renders a group image as caption text only. Group models never
+// receive raw image bytes; when captioning is disabled or unavailable the image
+// degrades to a placeholder.
+func groupImageText(id string, images map[string]model.ImageAsset) string {
+	a, ok := lookupImageAsset(images, id)
+	if !ok || a.Status != model.ImageDone {
+		return model.UnavailablePlaceholder
 	}
-	if a.Status == model.ImageDone {
-		if strings.TrimSpace(a.Caption) != "" {
-			return "[图片: " + strings.TrimSpace(a.Caption) + "]", "", false
-		}
-		if !opts.SupportsVision {
-			return "[图片]", "", false
-		}
-		// Captioning is disabled or produced no text: fall through to the
-		// original image path when the model supports vision.
+	if caption := strings.TrimSpace(a.Caption); caption != "" {
+		return "[图片: " + caption + "]"
 	}
-	if a.Status == model.ImageDuplicate {
-		return "[图片: 转述处理中]", "", false
-	}
-	if !opts.SupportsVision {
-		switch a.Status {
-		case model.ImageFailed:
-			return "[图片: 转述失败]", "", false
-		case model.ImagePendingCaption, model.ImageCaptioning:
-			return "[图片: 转述处理中]", "", false
-		default:
-			return "[图片: 加载中]", "", false
-		}
-	}
-	path := a.VisionPath
-	if path == "" {
-		path = a.LocalPath
-	}
-	if path == "" && !(opts.AllowRemoteImage && a.SourceURL != "") {
-		if a.Status == model.ImageFailed {
-			return "[图片: 转述失败]", "", false
-		}
-		return "[图片: 加载中]", "", false
-	}
-	if allowed != nil && !allowed[id] {
-		return "[图片: 超出本次可查看数量]", "", false
-	}
-	if *used >= opts.MaxImages {
-		return "[图片: 超出本次可查看数量]", "", false
-	}
-	if path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil && len(data) > 0 {
-			mime := visionMIME(a, path)
-			*used = *used + 1
-			return "", "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), true
-		}
-	}
-	if opts.AllowRemoteImage && a.SourceURL != "" {
-		*used = *used + 1
-		return "", a.SourceURL, true
-	}
-	if a.Status == model.ImageFailed {
-		return "[图片: 转述失败]", "", false
-	}
-	return "[图片: 加载中]", "", false
-}
-
-const maxPrivateImages = 6
-
-// recentImageBudget reserves the newest raw-image slots first, so a long
-// history cannot crowd out the image the user just posted.
-func recentImageBudget(messages []model.Message, images map[string]model.ImageAsset, supportsVision, allowRemote bool, max int, useCaptions bool) map[string]bool {
-	allowed := make(map[string]bool)
-	if !supportsVision || max <= 0 {
-		return allowed
-	}
-	count := 0
-	for i := len(messages) - 1; i >= 0 && count < max; i-- {
-		for j := len(messages[i].Parts) - 1; j >= 0; j-- {
-			p := messages[i].Parts[j]
-			if p.Type != model.PartImage || p.ImageID == "" || allowed[p.ImageID] {
-				continue
-			}
-			a, ok := lookupImageAsset(images, p.ImageID)
-			if !ok || !imageNeedsRaw(a, supportsVision, allowRemote, useCaptions) {
-				continue
-			}
-			allowed[p.ImageID] = true
-			count++
-		}
-	}
-	return allowed
-}
-
-func imageNeedsRaw(a model.ImageAsset, supportsVision, allowRemote, useCaptions bool) bool {
-	if !supportsVision {
-		return false
-	}
-	if useCaptions && a.Status == model.ImageDone && strings.TrimSpace(a.Caption) != "" {
-		return false
-	}
-	if a.VisionPath != "" || a.LocalPath != "" {
-		return true
-	}
-	return allowRemote && a.SourceURL != ""
+	return model.UnavailablePlaceholder
 }
 
 func lookupImageAsset(images map[string]model.ImageAsset, id string) (model.ImageAsset, bool) {
@@ -359,14 +237,6 @@ func fileText(p model.Part) string {
 	return "[文件: " + name + "]"
 }
 
-func truncateRunes(s string, n int) string {
-	if n <= 0 || utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "..."
-}
-
 func displayOr(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {
 		return fallback
@@ -386,8 +256,6 @@ func derefInt64(v *int64) int64 {
 // used, with a placeholder as the last resort.
 func BuildPrivate(system string, messages []model.Message, images map[string]model.ImageAsset, supportsVision bool) []llm.Message {
 	out := []llm.Message{llm.SystemText(system)}
-	allowedImages := recentImageBudget(messages, images, supportsVision, false, maxPrivateImages, false)
-	imagesUsed := 0
 	for _, m := range messages {
 		if m.Role == "assistant" {
 			text := m.PlainText()
@@ -410,12 +278,7 @@ func BuildPrivate(system string, messages []model.Message, images map[string]mod
 					text.WriteString(rendered)
 				}
 				if imageURL != "" {
-					if !allowedImages[p.ImageID] || imagesUsed >= maxPrivateImages {
-						text.WriteString("[图片: 超出本次可查看数量]")
-					} else {
-						imagesUsed++
-						parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: imageURL, Detail: "auto"}})
-					}
+					parts = append(parts, llm.ContentPart{Type: "image_url", ImageURL: &llm.ImageURL{URL: imageURL, Detail: "auto"}})
 				}
 			case model.PartAt:
 				if p.Name != "" {
@@ -502,7 +365,7 @@ func appendContextTrace(out []llm.Message, raw string) []llm.Message {
 func resolvePrivateImage(id string, images map[string]model.ImageAsset, supportsVision bool) (text, imageURL string) {
 	a, ok := images[id]
 	if !ok {
-		return "[图片: 加载中]", ""
+		return model.UnavailablePlaceholder, ""
 	}
 	if a.CanonicalID != "" {
 		if c, found := images[a.CanonicalID]; found {
@@ -520,8 +383,6 @@ func resolvePrivateImage(id string, images map[string]model.ImageAsset, supports
 	if path != "" {
 		pathLabel = "[图片: 本地路径: " + path + "]"
 	}
-	// Private chat never uses VLM captions. A vision model gets the original
-	// image; other models only get the path/placeholder text.
 	if supportsVision {
 		visionPath := a.VisionPath
 		if visionPath == "" {
@@ -535,20 +396,10 @@ func resolvePrivateImage(id string, images map[string]model.ImageAsset, supports
 			}
 		}
 	}
-	switch a.Status {
-	case model.ImagePendingDownload, model.ImageDownloading:
-		return "[图片: 加载中]", ""
-	case model.ImageFailed:
-		if pathLabel != "" {
-			return pathLabel, ""
-		}
-		return "[图片: 加载失败]", ""
-	default:
-		if pathLabel != "" {
-			return pathLabel, ""
-		}
-		return "[图片]", ""
+	if pathLabel != "" {
+		return pathLabel, ""
 	}
+	return model.UnavailablePlaceholder, ""
 }
 
 func visionMIME(a model.ImageAsset, path string) string {

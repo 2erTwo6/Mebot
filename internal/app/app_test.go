@@ -40,7 +40,6 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 			Allow:    []int64{123},
 			Triggers: config.TriggerConfig{Mention: true, ReplyToBot: true, IgnoreAtAll: true},
 			Reply:    config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context:  config.ContextConfig{MaxMessages: 100},
 		},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", SupportsVision: false,
@@ -172,7 +171,7 @@ func TestPrivateReplyAndHistory(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxMessages: 100}},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
 			Private: config.PrivateLLM{
@@ -294,7 +293,7 @@ func TestPrivateImageOnlyDoesNotTriggerReply(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}, Context: config.ContextConfig{MaxMessages: 100}},
+		Groups: config.GroupsConfig{Reply: config.ReplyConfig{Cooldown: 0}},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
 			Private: config.PrivateLLM{
@@ -405,7 +404,7 @@ func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Context: config.ContextConfig{MaxMessages: 100}},
+		Groups: config.GroupsConfig{},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},
 			Private: config.PrivateLLM{
@@ -478,8 +477,8 @@ func TestPrivateUnknownCommandDoesNotReachModel(t *testing.T) {
 	}
 	sess, _ := st.GetSession(ctx, "qq:private:42")
 	if sess != nil {
-		if n, _ := st.CountMessages(ctx, sess.ID); n != 0 {
-			t.Fatalf("messages = %d, slash command must not enter context", n)
+		if msgs, _ := st.ListMessagesUpTo(ctx, sess.ID, 1<<62, 10); len(msgs) != 0 {
+			t.Fatalf("messages = %d, slash command must not enter context", len(msgs))
 		}
 	}
 }
@@ -513,7 +512,7 @@ func TestPrivateBusyGuard(t *testing.T) {
 	cfg := &config.Config{
 		OwnerQQ: 42, BotName: "Mebot",
 		OneBot: config.OneBotConfig{Path: "/onebot/v11/ws", AccessToken: "tok", ReadLimit: 1 << 20},
-		Groups: config.GroupsConfig{Context: config.ContextConfig{MaxMessages: 100}},
+		Groups: config.GroupsConfig{},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(30 * time.Second)},
 			Private: config.PrivateLLM{

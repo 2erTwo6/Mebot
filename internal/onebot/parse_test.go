@@ -141,3 +141,26 @@ func TestParseStickerIsImageInGroupAndFaceInPrivate(t *testing.T) {
 		t.Fatalf("private normal image parts = %#v images=%#v", privateNormal.Parts, privateNormal.Images)
 	}
 }
+
+func TestParseForwardSegmentKeepsResourceID(t *testing.T) {
+	raw := []byte(`{
+"time": 1700000000, "self_id": 999, "post_type": "message",
+"message_type": "private", "sub_type": "friend", "user_id": 42, "message_id": 7,
+"sender": {"user_id": 42, "nickname": "owner"},
+"message": [{"type": "forward", "data": {"id": "forward-res-id"}}]
+}`)
+	var ev Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Parse(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Forwards) != 1 || p.Forwards[0].ID != "forward-res-id" || p.Forwards[0].PartIndex != 0 {
+		t.Fatalf("forwards = %#v", p.Forwards)
+	}
+	if len(p.Parts) != 1 || p.Parts[0].Type != model.PartForward {
+		t.Fatalf("parts = %#v", p.Parts)
+	}
+}

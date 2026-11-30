@@ -119,14 +119,24 @@ func (m *Manager) runWorker(ctx context.Context, tr *taskRun, messages []llm.Mes
 		})
 		m.persistRunProgress(tr, messages, usage)
 		if len(resp.ToolCalls) == 0 {
-			return resp.Content, messages, usage, nil
+			// The model may have produced its final answer while an interjection
+			// was in flight. Drain it atomically with closing the acceptance gate;
+			// if one arrived, continue the same worker context instead of losing
+			// the message in a channel with no reader.
+			notes, stop := tr.finishInterjectLoopEitherDrains()
+			if stop {
+				return resp.Content, messages, usage, nil
+			}
+			messages = append(messages, llm.UserText("[前台插话]\n"+strings.Join(notes, "\n")))
+			m.persistRunProgress(tr, messages, usage)
+			continue
 		}
 		for _, call := range resp.ToolCalls {
 			result, imageURL, err := m.execWorkerTool(ctx, tr, handlers, call)
 			if err != nil {
 				result = "工具执行失败: " + err.Error()
 			}
-			messages = append(messages, llm.ToolResult(call.ID, truncate(result, m.cfg.Agent.MaxOutputBytes)))
+			messages = append(messages, llm.ToolResult(call.ID, result))
 			if imageURL != "" {
 				messages = append(messages, imageMessage(imageURL))
 			}
@@ -448,7 +458,7 @@ func (b *cappedBuffer) String() string {
 }
 
 // collectArtifacts lists regular files under the workspace for reporting.
-func collectArtifacts(root string, limit int) []string {
+func collectArtifacts(root string) []string {
 	var out []string
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -465,26 +475,12 @@ func collectArtifacts(root string, limit int) []string {
 			return nil
 		}
 		out = append(out, rel)
-		if len(out) >= limit {
-			return filepath.SkipAll
-		}
 		return nil
 	})
 	return out
 }
 
 type toolHandler func(context.Context, json.RawMessage) (string, error)
-
-func shortErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	if len(msg) > 300 {
-		msg = msg[:300] + "..."
-	}
-	return msg
-}
 
 func truncate(s string, n int) string {
 	if n <= 0 || len(s) <= n {
@@ -501,28 +497,6 @@ func truncate(s string, n int) string {
 }
 
 func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
-
-func splitText(s string, maxBytes int) []string {
-	if maxBytes <= 0 {
-		maxBytes = 3500
-	}
-	var out []string
-	for len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8Start(s[cut]) {
-			cut--
-		}
-		if cut == 0 {
-			cut = maxBytes
-		}
-		out = append(out, strings.TrimSpace(s[:cut]))
-		s = s[cut:]
-	}
-	if strings.TrimSpace(s) != "" {
-		out = append(out, strings.TrimSpace(s))
-	}
-	return out
-}
 
 func shortID(id string) string {
 	if len(id) > 8 {

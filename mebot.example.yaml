@@ -37,30 +37,13 @@ groups:
     quote: true          # 回复时引用触发消息
     at_sender: false     # 是否额外 @ 发送者
     cooldown: 8s         # 同群两次回复的最小间隔
-  context:
-    max_messages: 300    # 群 prompt 最多携带的最近消息数；0 = 不限制
-  proactive:
-    enabled: false       # 主动接话默认关闭，避免刷屏
-    check_interval: 1m
-    active_window: "09:00-23:00"
-    min_recent: 30m      # 群最近 30 分钟内有消息才考虑
-    cooldown: 2h         # 距上次机器人发言/主动尝试至少 2 小时
-    probability: 0.15    # 每次检查的触发概率
-    daily_cap: 3         # 每个群每天最多主动尝试次数
-    # 每天固定时刻的主动发言（对所有允许群生效；模型可用 <silent/> 保持沉默）
-    # schedules:
-    #   - at: "09:00"
-    #     hint: "早上好，看看群里昨晚聊了什么，自然地接一句"
-    #   - at: "22:30"
-    #     hint: "提醒大家注意休息，但不要像复读机"
 
 llm:
-  # 群聊模型：建议使用支持视觉的模型，未完成转述的图片会直接给它。
+  # 群聊模型只看图片转述文本，不接收原图。
   group:
     base_url: "${LLM_BASE_URL}"
     api_key: "${LLM_API_KEY}"
     model: "${LLM_MODEL}"
-    supports_vision: true
     timeout: 120s
 
   # 图片转述只用于群聊（含 QQ 表情包）；私聊固定不转述，直接把原图交给支持视觉的前台模型。
@@ -88,7 +71,6 @@ image:
     enabled: false       # 仅群聊生效；私聊固定不转述。开启前先配置 llm.vlm
     concurrency: 1
     retries: 2
-    max_images_per_request: 6
     vision_max_edge: 1568
     # prompt: "请用中文客观描述这张图片……"
   dedup:
@@ -127,7 +109,7 @@ agent:
   max_steps: 0
   task_timeout: 0s     # 0 表示任务不设总时长上限
   ask_timeout: 30m
-  max_output_bytes: 32768
+  max_output_bytes: 32768  # 只限制 bash 捕获输出；不截断 LLM 工具结果
   # send_file 交付的单文件上限。4 GiB 对齐 SnowLuma 的文件上传上限；
   # 超过会在复制进 outbox 之前就拒绝。
   max_file_bytes: 4294967296

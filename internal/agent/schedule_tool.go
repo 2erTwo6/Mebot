@@ -287,7 +287,7 @@ func scheduledTaskDetail(st *model.ScheduledTask, loc *time.Location) string {
 	if st.LastError != "" {
 		b.WriteString("最近错误：" + st.LastError + "\n")
 	}
-	b.WriteString("提示词：\n" + truncate(st.Instructions, 2000))
+	b.WriteString("提示词：\n" + st.Instructions)
 	return b.String()
 }
 

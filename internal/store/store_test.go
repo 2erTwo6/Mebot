@@ -78,7 +78,7 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	if len(remaining) != 1 || remaining[0].ID != msgs[1].ID {
 		t.Fatalf("remaining = %#v", remaining)
 	}
-	n, err = st.ClearSession(ctx, s.ID)
+	n, err = st.ClearSessionUpTo(ctx, s.ID, max)
 	if err != nil || n != 1 {
 		t.Fatalf("clear n=%d err=%v", n, err)
 	}
@@ -88,7 +88,7 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	}
 }
 
-func TestTaskOrderingAndCounts(t *testing.T) {
+func TestTaskOrdering(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
@@ -109,10 +109,6 @@ func TestTaskOrderingAndCounts(t *testing.T) {
 	}
 	if list[1].ID != "task-3" || list[2].ID != "task-1" {
 		t.Fatalf("finished tasks should be newest first: %#v", list)
-	}
-	n, err := st.CountRunningTasks(ctx)
-	if err != nil || n != 1 {
-		t.Fatalf("running count = %d, err=%v", n, err)
 	}
 }
 

@@ -43,7 +43,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ─────�
 | `send_file` | 复制到 outbox，再按类型走图片/视频消息或 `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
 | `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
-| `interject` | 给运行中的任务传话；催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
+| `interject` | 给运行中或已结束的任务传话；运行中直接送达，已结束则带原 transcript/工作区重新拉起。催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
 | `schedule_task` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
 
@@ -55,7 +55,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ─────�
 | `read_image` | 读取本地图片；工具结果只放文本占位，图片作为下一条 user 消息注入 |
 | `ask` | 向前台提问；内存阻塞等待，`agent.ask_timeout` 超时后返回"等待超时" |
 | `web_search` | 开启 `web_search.enabled` 后可用：Tavily 联网搜索，返回标题/URL/摘要 |
-| `web_extract` | 开启后可用：Tavily 读取网页正文，结果截断到 12KB |
+| `web_extract` | 开启后可用：Tavily 读取网页正文，结果完整进入上下文 |
 
 模型返回的 `reasoning_content` 会随 assistant 消息原样回传，保证工具循环内推理模型的上下文连续；它也会在每一步写进 agent_runs 的 transcript，进程异常退出后还能检查现场。
 
@@ -100,6 +100,7 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 3. worker 上下文只有「固定系统提示 + 任务提示词 + 追加提示词」，后两者是连续两条 user 消息；工具循环不限轮数（`agent.max_steps: 0`），只受任务超时约束。
 4. 结束时写 `result` / `error` / `artifacts` / transcript，槽位释放。
 5. 给前台发 `[系统通知] [任务已结束] ...`，前台决定回复或 `send_file`。
+6. 对已结束任务调用 `interject` 时，把任务重新置为 running，读取最新 transcript，追加 `[前台插话]` 后启动新的 agent run；同一任务、同一工作区、同一上下文，完成后再次发结束通知。
 
 ### 询问
 
@@ -125,7 +126,7 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
    - 视频（mp4/m4v/mov）≤100 MiB 发 `video` 段（视频消息）；>100 MiB 是硬约束，一律走文件通道。
    - 其他类型走 `upload_private_file`，路径是 `file://<agent.outbox_mount>/<name>`。
 4. 图片/视频可以带 `text`：文本段和媒体段拼成一条 `send_private_msg` 发出，文本同时以 assistant 消息入库；文件通道不能附带文字。
-5. 图片/视频消息发送失败时回退 `upload_private_file`，并在工具结果里说明；此时 caption 不发送也不入库。
+5. 图片/视频消息发送失败时直接返回错误；此时 caption 不发送也不入库。
 5. SnowLuma 容器必须把 outbox 挂到 `agent.outbox_mount`（本部署是 `/outbox`）。
 
 ## 提示词

@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -529,9 +528,8 @@ func (p *Pipeline) processCaption(id string) {
 	}
 	caption := strings.TrimSpace(resp.Content)
 	if caption == "" {
-		caption = "（图片没有可用描述）"
+		caption = model.UnavailablePlaceholder
 	}
-	caption = truncateRunes(caption, 500)
 	_ = p.store.SetImageCaption(ctx, id, caption, p.vlm.Model())
 }
 
@@ -547,14 +545,6 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
-}
-
-func truncateRunes(s string, n int) string {
-	if n <= 0 || utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "..."
 }
 
 // refreshURL asks OneBot for the source message again; SnowLuma refreshes

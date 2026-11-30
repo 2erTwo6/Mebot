@@ -79,11 +79,10 @@ func TestGroupWebSearchToolLoop(t *testing.T) {
 	cfg := &config.Config{
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
-			Reply:   config.ReplyConfig{Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: false}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}

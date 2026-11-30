@@ -24,8 +24,19 @@ type Parsed struct {
 	Parts      []model.Part
 	Images     []model.ImageRef
 	Files      []FileRef
+	Forwards   []ForwardRef
 	Text       string
 	IsSelfEcho bool
+	// ForwardExpanded is set by the app after it successfully fetches at least
+	// one forwarded chat record.
+	ForwardExpanded bool
+}
+
+// ForwardRef points at an incoming merged-forward segment that should be
+// expanded through the OneBot get_forward_msg action.
+type ForwardRef struct {
+	PartIndex int
+	ID        string
 }
 
 // FileRef points at an incoming file segment that should be downloaded
@@ -153,7 +164,18 @@ func Parse(ev *Event) (*Parsed, error) {
 				Size:      size,
 			})
 		case "forward":
+			id := strings.TrimSpace(dataString(seg.Data, "id"))
+			if id == "" {
+				id = strings.TrimSpace(dataString(seg.Data, "res_id"))
+			}
+			if id == "" {
+				id = strings.TrimSpace(dataString(seg.Data, "forward_id"))
+			}
+			idx := len(p.Parts)
 			p.Parts = append(p.Parts, model.Part{Type: model.PartForward, Text: "[合并转发]"})
+			if id != "" {
+				p.Forwards = append(p.Forwards, ForwardRef{PartIndex: idx, ID: id})
+			}
 		case "json":
 			p.Parts = append(p.Parts, model.Part{Type: model.PartCard, Text: cardSummary(seg.Data)})
 		case "xml":
@@ -224,16 +246,6 @@ func (p *Parsed) HasAtSelf() bool {
 	self := int64(p.Event.SelfID)
 	for _, part := range p.Parts {
 		if part.Type == model.PartAt && part.QQ == self && self != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// HasAtAll reports whether the message mentions everyone.
-func (p *Parsed) HasAtAll() bool {
-	for _, part := range p.Parts {
-		if part.Type == model.PartAt && part.QQ == 0 && part.Name == "全体成员" {
 			return true
 		}
 	}

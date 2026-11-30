@@ -28,8 +28,8 @@ func TestBuildGroupUsesCaptionAndSenderMetadata(t *testing.T) {
 	}
 	msgsOut := BuildGroup(msgs, GroupOptions{
 		BotName: "Mebot", GroupName: "群", GroupID: 1, SelfID: 999,
-		Now:            time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
-		SupportsVision: true, Images: images,
+		Now:     time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+		Images:  images,
 		Trigger: model.Trigger{Reason: model.TriggerMention, SenderName: "小红"},
 	})
 	if len(msgsOut) < 3 {
@@ -52,26 +52,22 @@ func TestBuildGroupUsesCaptionAndSenderMetadata(t *testing.T) {
 	}
 }
 
-func TestBuildGroupPendingImageVisionAndFallback(t *testing.T) {
-	dir := t.TempDir()
-	imgPath := filepath.Join(dir, "x.jpg")
-	if err := os.WriteFile(imgPath, []byte("fake-jpeg"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+func TestBuildGroupUsesCaptionOnlyAndPlaceholder(t *testing.T) {
 	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
 		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}
 	images := map[string]model.ImageAsset{
-		"img": {ID: "img", Status: model.ImagePendingCaption, LocalPath: imgPath, MIME: "image/jpeg"},
+		"img": {ID: "img", Status: model.ImagePendingCaption, LocalPath: "/tmp/x.jpg", MIME: "image/jpeg"},
 	}
-	withVision := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: true, Images: images})
-	parts, ok := withVision[len(withVision)-1].Content.([]llm.ContentPart)
-	if !ok || len(parts) < 2 || parts[1].ImageURL == nil {
-		t.Fatalf("expected image part, got %#v", withVision[len(withVision)-1].Content)
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, Images: images})
+	if messageHasImage(out[len(out)-1]) {
+		t.Fatal("group model must never receive raw image bytes")
 	}
-	without := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: false, Images: images})
-	text, _ := without[len(without)-1].Content.(string)
-	if !strings.Contains(text, "转述处理中") {
-		t.Fatalf("expected placeholder, got %q", text)
+	if text := messageText(out[len(out)-1]); !strings.Contains(text, model.UnavailablePlaceholder) {
+		t.Fatalf("expected unified placeholder, got %q", text)
+	}
+	out = BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if text := messageText(out[len(out)-1]); !strings.Contains(text, model.UnavailablePlaceholder) {
+		t.Fatalf("expected unified placeholder, got %q", text)
 	}
 }
 
@@ -308,30 +304,23 @@ func messageText(msg llm.Message) string {
 	}
 }
 
-func TestBuildGroupPrefersNewestImages(t *testing.T) {
+func TestBuildGroupNeverSendsRawImages(t *testing.T) {
 	msgs, images := imageMessages(t, 8)
-	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, SupportsVision: true, MaxImages: 3, Images: images})
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, Images: images})
 	if len(out) != 9 {
 		t.Fatalf("messages = %d", len(out))
 	}
-	imageCount := 0
 	for i := 1; i < len(out); i++ {
-		hasImage := messageHasImage(out[i])
-		if hasImage {
-			imageCount++
-			if i < 6 {
-				t.Fatalf("old message %d got an image slot", i)
-			}
-		} else if !strings.Contains(messageText(out[i]), "超出本次可查看数量") {
-			t.Fatalf("old message %d placeholder = %q", i, messageText(out[i]))
+		if messageHasImage(out[i]) {
+			t.Fatalf("message %d received raw image bytes", i)
 		}
-	}
-	if imageCount != 3 {
-		t.Fatalf("images sent = %d, want 3", imageCount)
+		if !strings.Contains(messageText(out[i]), model.UnavailablePlaceholder) {
+			t.Fatalf("message %d missing unified placeholder: %q", i, messageText(out[i]))
+		}
 	}
 }
 
-func TestBuildPrivatePrefersNewestImages(t *testing.T) {
+func TestBuildPrivateSendsAllImages(t *testing.T) {
 	msgs, images := imageMessages(t, 8)
 	out := BuildPrivate("sys", msgs, images, true)
 	if len(out) != 9 {
@@ -339,18 +328,12 @@ func TestBuildPrivatePrefersNewestImages(t *testing.T) {
 	}
 	imageCount := 0
 	for i := 1; i < len(out); i++ {
-		hasImage := messageHasImage(out[i])
-		if hasImage {
+		if messageHasImage(out[i]) {
 			imageCount++
-			if i < 3 {
-				t.Fatalf("old message %d got an image slot", i)
-			}
-		} else if !strings.Contains(messageText(out[i]), "超出本次可查看数量") {
-			t.Fatalf("old message %d placeholder = %q", i, messageText(out[i]))
 		}
 	}
-	if imageCount != 6 {
-		t.Fatalf("images sent = %d, want 6", imageCount)
+	if imageCount != 8 {
+		t.Fatalf("images sent = %d, want 8", imageCount)
 	}
 }
 
@@ -400,7 +383,7 @@ func TestBuildPrivatePendingImageHasNoPath(t *testing.T) {
 	}
 	out := BuildPrivate("sys", msgs, images, false)
 	text := messageText(out[len(out)-1])
-	if strings.Contains(text, "本地路径") || !strings.Contains(text, "加载中") {
+	if strings.Contains(text, "本地路径") || !strings.Contains(text, model.UnavailablePlaceholder) {
 		t.Fatalf("pending image prompt = %q", text)
 	}
 }

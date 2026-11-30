@@ -26,13 +26,15 @@ type sentMsg struct {
 }
 
 type fakeSender struct {
-	mu       sync.Mutex
-	msgs     []sentMsg
-	files    []string
-	media    []onebot.Segment
-	sent     [][]onebot.Segment
-	mediaErr error
-	ch       chan sentMsg
+	mu        sync.Mutex
+	msgs      []sentMsg
+	files     []string
+	media     []onebot.Segment
+	sent      [][]onebot.Segment
+	forwards  [][]onebot.Segment
+	mediaErr  error
+	ch        chan sentMsg
+	forwardCh chan []onebot.Segment
 }
 
 func (f *fakeSender) SendPrivate(_ context.Context, userID int64, message []onebot.Segment) (int64, error) {
@@ -68,6 +70,19 @@ func (f *fakeSender) UploadPrivateFile(_ context.Context, _ int64, path, _ strin
 	f.files = append(f.files, path)
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeSender) SendPrivateForward(_ context.Context, _ int64, _ string, content []onebot.Segment) (int64, error) {
+	f.mu.Lock()
+	f.forwards = append(f.forwards, content)
+	f.mu.Unlock()
+	if f.forwardCh != nil {
+		select {
+		case f.forwardCh <- content:
+		default:
+		}
+	}
+	return 888, nil
 }
 
 func (f *fakeSender) snapshot() []sentMsg {

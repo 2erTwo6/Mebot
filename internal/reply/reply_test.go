@@ -18,9 +18,11 @@ import (
 )
 
 type fakeSender struct {
-	mu   sync.Mutex
-	msgs [][]onebot.Segment
-	ch   chan []onebot.Segment
+	mu        sync.Mutex
+	msgs      [][]onebot.Segment
+	forwards  [][]onebot.Segment
+	ch        chan []onebot.Segment
+	forwardCh chan []onebot.Segment
 }
 
 func (f *fakeSender) SendGroup(_ context.Context, _ int64, msg []onebot.Segment) (int64, error) {
@@ -32,6 +34,19 @@ func (f *fakeSender) SendGroup(_ context.Context, _ int64, msg []onebot.Segment)
 	default:
 	}
 	return 555, nil
+}
+
+func (f *fakeSender) SendGroupForward(_ context.Context, _ int64, _ string, content []onebot.Segment) (int64, error) {
+	f.mu.Lock()
+	f.forwards = append(f.forwards, content)
+	f.mu.Unlock()
+	if f.forwardCh != nil {
+		select {
+		case f.forwardCh <- content:
+		default:
+		}
+	}
+	return 777, nil
 }
 
 func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
@@ -63,11 +78,10 @@ func TestGroupReplyUsesSnapshotAndStoresReply(t *testing.T) {
 	cfg := &config.Config{
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
-			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Quote: true, Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: true}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
@@ -214,11 +228,10 @@ func TestSnapshotExcludesMessagesArrivingDuringGeneration(t *testing.T) {
 	cfg := &config.Config{
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
-			Reply:   config.ReplyConfig{Quote: true, Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Quote: true, Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{SupportsVision: false}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(10 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
@@ -284,11 +297,10 @@ func TestGroupReplyStripsMarkdownForSendButKeepsHistory(t *testing.T) {
 	cfg := &config.Config{
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
-			Reply:   config.ReplyConfig{Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
@@ -340,11 +352,10 @@ func TestGroupReplyConvertsMentionSyntaxToAtSegment(t *testing.T) {
 	cfg := &config.Config{
 		BotName: "Mebot",
 		Groups: config.GroupsConfig{
-			Reply:   config.ReplyConfig{Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
@@ -390,11 +401,10 @@ func TestGroupReplyConvertsQuoteSyntaxToReplySegment(t *testing.T) {
 		Groups: config.GroupsConfig{
 			// The model's explicit quote must work even when automatic
 			// quoting of the trigger is disabled.
-			Reply:   config.ReplyConfig{Quote: false, Cooldown: 0},
-			Context: config.ContextConfig{MaxMessages: 100},
+			Reply: config.ReplyConfig{Quote: false, Cooldown: 0},
 		},
 		LLM:   config.LLMConfig{Group: config.Endpoint{}},
-		Image: config.ImageConfig{Caption: config.CaptionConfig{MaxImagesPerRequest: 6}},
+		Image: config.ImageConfig{Caption: config.CaptionConfig{}},
 	}
 	client := llm.New(config.Endpoint{BaseURL: llmSrv.URL, Model: "m", Timeout: config.Duration(5 * time.Second)}, nil)
 	sender := &fakeSender{ch: make(chan []onebot.Segment, 4)}
@@ -420,5 +430,52 @@ func TestGroupReplyConvertsQuoteSyntaxToReplySegment(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("reply not sent")
+	}
+}
+
+func TestLongGroupReplyUsesMergedForward(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Groups:  config.GroupsConfig{Reply: config.ReplyConfig{Quote: true}},
+	}
+	sender := &fakeSender{
+		ch:        make(chan []onebot.Segment, 1),
+		forwardCh: make(chan []onebot.Segment, 1),
+	}
+	engine := New(st, cfg, nil, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &groupWorker{engine: engine, sessionID: s.ID, groupID: 1, groupName: "g"}
+	text := strings.Repeat("长", onebot.ForwardTextThreshold+1)
+	if !w.send(text, &model.Trigger{TriggerMessageID: 100, SenderID: 42}) {
+		t.Fatal("send failed")
+	}
+	select {
+	case content := <-sender.forwardCh:
+		if len(content) != 1 || content[0].Type != "text" {
+			t.Fatalf("forward content = %#v", content)
+		}
+		if got, _ := content[0].Data["text"].(string); got != text {
+			t.Fatalf("forward text length = %d, want %d", len([]rune(got)), len([]rune(text)))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("long reply was not forwarded")
+	}
+	sender.mu.Lock()
+	normalSends := len(sender.msgs)
+	sender.mu.Unlock()
+	if normalSends != 0 {
+		t.Fatalf("long reply used %d normal sends", normalSends)
 	}
 }

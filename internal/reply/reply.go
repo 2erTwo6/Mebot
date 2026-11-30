@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/2erTwo6/mebot/internal/config"
 	"github.com/2erTwo6/mebot/internal/format"
@@ -46,6 +45,11 @@ type request struct {
 	trigger *model.Trigger
 	control func(context.Context) error
 }
+
+const (
+	groupImageWaitTimeout  = 60 * time.Second
+	groupImagePollInterval = 100 * time.Millisecond
+)
 
 type groupWorker struct {
 	engine    *Engine
@@ -238,6 +242,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 			}
 		}
 	}
+	w.waitForTriggerImages(w.engine.ctx, t)
 	w.mu.Lock()
 	groupName := w.groupName
 	w.mu.Unlock()
@@ -248,7 +253,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		}
 		return
 	}
-	messages, err := w.engine.store.ListMessagesUpTo(w.engine.ctx, w.sessionID, maxID, w.engine.cfg.Groups.Context.MaxMessages)
+	messages, err := w.engine.store.ListMessagesUpTo(w.engine.ctx, w.sessionID, maxID, 0)
 	if err != nil {
 		w.engine.log.Error("load snapshot", "err", err)
 		return
@@ -259,19 +264,16 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		return
 	}
 	promptMessages := prompt.BuildGroup(messages, prompt.GroupOptions{
-		BotName:        w.engine.cfg.BotName,
-		Persona:        w.engine.cfg.Persona,
-		GroupName:      groupName,
-		GroupID:        w.groupID,
-		SelfID:         t.SelfID,
-		Now:            time.Now(),
-		MaxMessages:    w.engine.cfg.Groups.Context.MaxMessages,
-		SupportsVision: w.engine.cfg.LLM.Group.SupportsVision,
-		MaxImages:      w.engine.cfg.Image.Caption.MaxImagesPerRequest,
-		Trigger:        *t,
-		Images:         images,
-		Quotes:         quotes,
-		WebSearch:      w.engine.search != nil,
+		BotName:   w.engine.cfg.BotName,
+		Persona:   w.engine.cfg.Persona,
+		GroupName: groupName,
+		GroupID:   w.groupID,
+		SelfID:    t.SelfID,
+		Now:       time.Now(),
+		Trigger:   *t,
+		Images:    images,
+		Quotes:    quotes,
+		WebSearch: w.engine.search != nil,
 	})
 	var tools []llm.Tool
 	if w.engine.search != nil {
@@ -304,49 +306,139 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	w.mu.Unlock()
 }
 
+// waitForTriggerImages holds this group's LLM turn until every image attached
+// to the triggering message has finished captioning or failed. Group models
+// only receive captions, so generating earlier would force a placeholder.
+func (w *groupWorker) waitForTriggerImages(ctx context.Context, t *model.Trigger) {
+	if t == nil || t.TriggerMessageID == 0 || !w.groupCaptionEnabled() {
+		return
+	}
+	msg, err := w.engine.store.GetMessageByPlatformID(ctx, w.sessionID, t.TriggerMessageID)
+	if err != nil {
+		w.engine.log.Warn("load trigger message for image wait", "group_id", w.groupID, "err", err)
+		return
+	}
+	if msg == nil {
+		return
+	}
+	ids := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	for _, part := range msg.Parts {
+		if part.Type != model.PartImage || part.ImageID == "" || seen[part.ImageID] {
+			continue
+		}
+		seen[part.ImageID] = true
+		ids = append(ids, part.ImageID)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	deadline := time.Now().Add(groupImageWaitTimeout)
+	for {
+		ready := true
+		for _, id := range ids {
+			if !w.groupImageReady(ctx, id) {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			return
+		}
+		if time.Now().After(deadline) {
+			w.engine.log.Warn("group image wait timed out", "group_id", w.groupID, "images", len(ids))
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(groupImagePollInterval):
+		}
+	}
+}
+
+func (w *groupWorker) groupCaptionEnabled() bool {
+	cfg := w.engine.cfg
+	if cfg == nil || !cfg.Image.Caption.Enabled {
+		return false
+	}
+	return cfg.LLM.VLM.BaseURL != "" && cfg.LLM.VLM.Model != ""
+}
+
+func (w *groupWorker) groupImageReady(ctx context.Context, id string) bool {
+	a, err := w.engine.store.GetImage(ctx, id)
+	if err != nil {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if a.CanonicalID != "" {
+		canonical, err := w.engine.store.GetImage(ctx, a.CanonicalID)
+		if err != nil {
+			return false
+		}
+		if canonical == nil {
+			return true
+		}
+		a = canonical
+	}
+	return a.Status == model.ImageDone || a.Status == model.ImageFailed
+}
+
 func (w *groupWorker) send(text string, t *model.Trigger) bool {
 	display := format.StripMarkdown(text)
 	display, explicitQuoteID := parseQuotePrefix(display)
 	if strings.TrimSpace(display) == "" {
 		return true
 	}
-	parts := splitText(display, 3500)
+
 	var firstPlatformID *int64
-	sent := false
-	for i, part := range parts {
-		segments := make([]onebot.Segment, 0, 3)
-		if i == 0 {
-			// An explicit model-chosen quote takes precedence over the
-			// automatic "reply to trigger" behavior.
-			quoteID := int64(0)
-			if explicitQuoteID != 0 {
-				quoteID = explicitQuoteID
-			} else if w.engine.cfg.Groups.Reply.Quote {
-				quoteID = t.TriggerMessageID
-			}
-			if quoteID != 0 {
-				segments = append(segments, onebot.Reply(quoteID))
-			}
+	if onebot.ShouldForwardText(display) {
+		forwarder, ok := w.engine.api.(groupForwardSender)
+		if !ok {
+			w.engine.log.Error("send group forward failed", "group_id", w.groupID, "err", "sender does not support merged forward")
+			return false
 		}
-		if i == 0 && w.engine.cfg.Groups.Reply.AtSender && t.SenderID != 0 {
+		content := parseMentionSegments(display)
+		if len(content) == 0 {
+			content = []onebot.Segment{onebot.Text(display)}
+		}
+		msgID, err := forwarder.SendGroupForward(w.engine.ctx, w.groupID, w.engine.cfg.BotName, content)
+		if err != nil {
+			w.engine.log.Error("send group forward failed", "group_id", w.groupID, "err", err)
+			return false
+		}
+		if msgID != 0 {
+			mid := msgID
+			firstPlatformID = &mid
+		}
+	} else {
+		segments := make([]onebot.Segment, 0, 3)
+		// An explicit model-chosen quote takes precedence over the automatic
+		// "reply to trigger" behavior.
+		quoteID := int64(0)
+		if explicitQuoteID != 0 {
+			quoteID = explicitQuoteID
+		} else if w.engine.cfg.Groups.Reply.Quote {
+			quoteID = t.TriggerMessageID
+		}
+		if quoteID != 0 {
+			segments = append(segments, onebot.Reply(quoteID))
+		}
+		if w.engine.cfg.Groups.Reply.AtSender && t.SenderID != 0 {
 			segments = append(segments, onebot.At(t.SenderID), onebot.Text(" "))
 		}
-		segments = append(segments, parseMentionSegments(part)...)
+		segments = append(segments, parseMentionSegments(display)...)
 		msgID, err := w.engine.api.SendGroup(w.engine.ctx, w.groupID, segments)
 		if err != nil {
 			w.engine.log.Error("send group reply failed", "group_id", w.groupID, "err", err)
 			return false
 		}
-		if i == 0 {
-			sent = true
-			if msgID != 0 {
-				mid := msgID
-				firstPlatformID = &mid
-			}
+		if msgID != 0 {
+			mid := msgID
+			firstPlatformID = &mid
 		}
-	}
-	if !sent {
-		return true
 	}
 	// Store the original Markdown so the model's own history keeps the rich
 	// form, while QQ only ever sees the cleaned text.
@@ -466,24 +558,7 @@ func StripWakePrefix(p *onebot.Parsed, prefixes []string) bool {
 	return false
 }
 
-func splitText(s string, maxBytes int) []string {
-	if maxBytes <= 0 {
-		maxBytes = 3500
-	}
-	var out []string
-	for len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		if cut == 0 {
-			cut = maxBytes
-		}
-		out = append(out, strings.TrimSpace(s[:cut]))
-		s = s[cut:]
-	}
-	if strings.TrimSpace(s) != "" {
-		out = append(out, strings.TrimSpace(s))
-	}
-	return out
+// groupForwardSender is implemented by the production OneBot client.
+type groupForwardSender interface {
+	SendGroupForward(ctx context.Context, groupID int64, senderName string, content []onebot.Segment) (int64, error)
 }

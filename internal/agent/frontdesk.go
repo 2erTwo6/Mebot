@@ -30,7 +30,7 @@ func (m *Manager) frontdeskSystem() string {
 - 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把已知路径原样写进 dispatch，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能根据已有信息直接回答就调用 answer_task；需要用户拿主意，就把问题如实转述给用户，等用户回复后再把用户回复转交给 worker，不增删信息。
-- 需要催促、补充要求、改变方向或要求撤销/还原时，用 interject 把用户的话转达给 worker；worker 会在下一次模型调用前看到，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
+- 需要催促、补充要求、改变方向或要求撤销/还原时，用 interject 把用户的话转达给 worker；运行中的 worker 会在下一次模型调用前看到，已结束的任务会带着原 transcript 和工作区重新拉起继续执行，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
 - 收到「[异常任务]」通知时，必须明确提醒用户：该任务异常退出、当前状态不明，可能已经产生部分副作用；不要把任务说成已完成、成功或失败。
 - 用户要求「每天/每周/几点/过几小时」等定时或重复执行时，用 schedule_task 创建定时任务；到点会自动拉起后台 worker，不要用 dispatch 自己轮询，也不要声称自己会记住时间。
 - 定时任务的 repeat 用 once/daily/weekly/interval，time 用本地 24 小时制 HH:MM。report_after 是从计划执行时间起算的汇报延迟（例如 3h：05:00 执行、08:00 汇报）；任务若超过该时间才完成，则完成后立即汇报。
@@ -124,7 +124,7 @@ func (m *Manager) runFrontdesk(ctx context.Context, session *model.Session, mess
 				if result.err != nil {
 					result.result = "工具执行失败: " + result.err.Error()
 				}
-				messages = append(messages, llm.ToolResult(call.ID, truncate(result.result, 8000)))
+				messages = append(messages, llm.ToolResult(call.ID, result.result))
 			case <-ctx.Done():
 				// Some tools cannot observe cancellation (for example a local
 				// file read). Do not keep the turn blocked waiting for them.
@@ -271,7 +271,7 @@ func (m *Manager) execFrontdeskTool(ctx context.Context, session *model.Session,
 		if err := m.Interject(ctx, session.ID, task.ID, args.Message); err != nil {
 			return "", err
 		}
-		return "已转达给后台任务。", nil
+		return "已转达给后台任务。运行中的任务会继续执行；已结束的任务会用原上下文重新拉起。", nil
 	case "answer_task":
 		var args struct {
 			TaskID string `json:"task_id"`
@@ -333,7 +333,7 @@ func (m *Manager) frontdeskTools(session *model.Session) []llm.Tool {
 					"limit":   map[string]any{"type": "integer", "description": "条数；查任务时默认 20，传 -1 看全部；列任务时默认 5，上限 50"},
 				},
 			}),
-		llm.NewTool("interject", "给运行中的后台任务传话。催促、补充要求、改变方向或要求停止/恢复原状，都可以通过 message 传达；任务是否以及如何执行由 worker 判断。",
+		llm.NewTool("interject", "给后台任务传话。运行中的任务会在下一次模型调用前看到；已结束的任务会带着原 transcript 和工作区重新拉起继续执行。催促、补充要求、改变方向或要求停止/恢复原状，都可以通过 message 传达；任务是否以及如何执行由 worker 判断。",
 			map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -457,16 +457,7 @@ func (m *Manager) sendFile(ctx context.Context, session *model.Session, path, na
 			}
 			return fmt.Sprintf("已按%s消息发送 %s（%s）。", label, name, sizeLabel), nil
 		}
-		if ctx.Err() != nil {
-			return "", mediaErr
-		}
-		if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
-			return "", fmt.Errorf("%s消息发送失败（%v），回退文件通道也失败：%w", label, mediaErr, err)
-		}
-		if text != "" {
-			return fmt.Sprintf("%s消息发送失败（%v），已回退为文件发送 %s（%s）；附带的文字没有发出，请单独回复。", label, mediaErr, name, sizeLabel), nil
-		}
-		return fmt.Sprintf("%s消息发送失败（%v），已回退为文件发送 %s（%s）。", label, mediaErr, name, sizeLabel), nil
+		return "", fmt.Errorf("%s消息发送失败：%w", label, mediaErr)
 	}
 	if err := m.deliverFile(ctx, session, containerPath, name, size); err != nil {
 		return "", err
@@ -519,6 +510,12 @@ func (m *Manager) deliverMedia(ctx context.Context, session *model.Session, kind
 	})
 	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout(size))
 	defer cancel()
+	if text != "" && kind == channelImage && onebot.ShouldForwardText(text) {
+		if forwarder, ok := m.api.(privateForwardSender); ok {
+			_, err := forwarder.SendPrivateForward(ctx, session.PeerID, m.cfg.BotName, segments)
+			return err
+		}
+	}
 	_, err := m.api.SendPrivate(ctx, session.PeerID, segments)
 	return err
 }

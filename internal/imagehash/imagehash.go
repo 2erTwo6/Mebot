@@ -5,7 +5,6 @@ package imagehash
 import (
 	"fmt"
 	"image"
-	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -141,14 +140,3 @@ func dHash(img *image.Gray, w, h int) uint64 {
 
 // Distance returns the Hamming distance between two 64-bit hashes.
 func Distance(a, b uint64) int { return bits.OnesCount64(a ^ b) }
-
-// ColorModel helper kept for API completeness when callers want to reject
-// unsupported images before decoding.
-func IsSupportedModel(m color.Model) bool {
-	switch m {
-	case color.GrayModel, color.Gray16Model, color.RGBAModel, color.NRGBAModel,
-		color.RGBA64Model, color.NRGBA64Model, color.CMYKModel, color.YCbCrModel:
-		return true
-	}
-	return false
-}

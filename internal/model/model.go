@@ -32,13 +32,6 @@ type Session struct {
 	UpdatedAt      int64
 }
 
-// UMO returns the unified message origin used by Mebot, e.g.
-// "qq:group:123456". It plays the same role as AstrBot's
-// platform:message_type:session_id string.
-func (s Session) UMO() string {
-	return fmt.Sprintf("%s:%s:%d", s.Platform, s.Kind, s.PeerID)
-}
-
 // Part is one normalized message segment. Only text, image, at and reply are
 // structurally meaningful; the rest are represented as text placeholders with
 // Type kept for debugging.
@@ -56,6 +49,10 @@ type Part struct {
 	FilePath string `json:"file_path,omitempty"`
 	FileSize int64  `json:"file_size,omitempty"`
 }
+
+// UnavailablePlaceholder is the single fallback used in model-facing context
+// when content cannot be read or represented.
+const UnavailablePlaceholder = "[内容不可用]"
 
 const (
 	PartText    = "text"
@@ -264,8 +261,6 @@ const (
 	TriggerReplyToBot TriggerReason = "reply_to_bot"
 	TriggerWakePrefix TriggerReason = "wake_prefix"
 	TriggerKeyword    TriggerReason = "keyword"
-	TriggerSchedule   TriggerReason = "schedule"
-	TriggerIdle       TriggerReason = "idle"
 	TriggerManual     TriggerReason = "manual"
 )
 

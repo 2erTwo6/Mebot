@@ -99,13 +99,12 @@ type Request struct {
 
 // Client talks to one OpenAI-compatible endpoint.
 type Client struct {
-	baseURL        string
-	apiKey         string
-	model          string
-	supportsVision bool
-	http           *http.Client
-	headers        map[string]string
-	log            *slog.Logger
+	baseURL string
+	apiKey  string
+	model   string
+	http    *http.Client
+	headers map[string]string
+	log     *slog.Logger
 }
 
 // New builds a client from config. It does not make a network request.
@@ -123,22 +122,17 @@ func New(cfg config.Endpoint, log *slog.Logger) *Client {
 	}
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	return &Client{
-		baseURL:        base,
-		apiKey:         cfg.APIKey,
-		model:          cfg.Model,
-		supportsVision: cfg.SupportsVision,
-		http:           &http.Client{Timeout: timeout},
-		headers:        cfg.ExtraHeaders,
-		log:            log.With("component", "llm", "model", cfg.Model),
+		baseURL: base,
+		apiKey:  cfg.APIKey,
+		model:   cfg.Model,
+		http:    &http.Client{Timeout: timeout},
+		headers: cfg.ExtraHeaders,
+		log:     log.With("component", "llm", "model", cfg.Model),
 	}
 }
 
 // Model returns the configured model id.
 func (c *Client) Model() string { return c.model }
-
-// SupportsVision reports the configured capability flag. It is kept on the
-// caller side; this method exists for introspection only.
-func (c *Client) SupportsVision() bool { return c.supportsVision }
 
 // Complete sends one chat completion request with retries for transient
 // failures.
@@ -344,9 +338,6 @@ func UserText(text string) Message { return Message{Role: "user", Content: text}
 // SystemText builds a system message.
 func SystemText(text string) Message { return Message{Role: "system", Content: text} }
 
-// AssistantText builds an assistant message.
-func AssistantText(text string) Message { return Message{Role: "assistant", Content: text} }
-
 // UserWithImages builds a multimodal user message. images must be data URLs or
 // public HTTP URLs.
 func UserWithImages(text string, images []string) Message {
@@ -365,11 +356,6 @@ func DataURL(mime string, data []byte) string {
 // ToolResult builds a tool-role message answering one tool call.
 func ToolResult(callID, content string) Message {
 	return Message{Role: "tool", ToolCallID: callID, Content: content}
-}
-
-// AssistantToolCalls builds an assistant message carrying tool calls.
-func AssistantToolCalls(content string, calls []ToolCall) Message {
-	return Message{Role: "assistant", Content: content, ToolCalls: calls}
 }
 
 // NewTool builds a function tool with a JSON schema.

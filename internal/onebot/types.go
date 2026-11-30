@@ -73,7 +73,6 @@ type Event struct {
 	UserID        Int64          `json:"user_id"`
 	OperatorID    Int64          `json:"operator_id"`
 	MessageID     Int64          `json:"message_id"`
-	MessageSeq    int64          `json:"message_seq"`
 	Message       []Segment      `json:"message"`
 	RawMessage    string         `json:"raw_message"`
 	Sender        Sender         `json:"sender"`

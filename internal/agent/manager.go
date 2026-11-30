@@ -36,6 +36,11 @@ type Sender interface {
 	UploadPrivateFile(ctx context.Context, userID int64, path, name string) error
 }
 
+// privateForwardSender is implemented by the production OneBot client.
+type privateForwardSender interface {
+	SendPrivateForward(ctx context.Context, userID int64, senderName string, content []onebot.Segment) (int64, error)
+}
+
 type turnKind int
 
 const (
@@ -190,12 +195,7 @@ func (m *Manager) dispatch(ctx context.Context, session *model.Session, title, i
 		CreatedAt:    store.NowMS(),
 		StartedAt:    store.NowMS(),
 	}
-	tr := &taskRun{
-		task:      task,
-		sessionID: session.ID,
-		workspace: filepath.Join(m.cfg.Agent.Workspace, task.ID),
-		interject: make(chan string, 16),
-	}
+	tr := m.newTaskRun(task, session.ID)
 	m.runs[task.ID] = tr
 	m.wg.Add(1)
 	m.mu.Unlock()
@@ -207,13 +207,28 @@ func (m *Manager) dispatch(ctx context.Context, session *model.Session, title, i
 		m.wg.Done()
 		return nil, err
 	}
-	go m.execute(tr)
+	go m.execute(tr, nil)
 	return task, nil
 }
 
-func (m *Manager) execute(tr *taskRun) {
+func (m *Manager) newTaskRun(task *model.Task, sessionID string) *taskRun {
+	return &taskRun{
+		task:               task,
+		sessionID:          sessionID,
+		workspace:          filepath.Join(m.cfg.Agent.Workspace, task.ID),
+		interject:          make(chan string, 16),
+		acceptingInterject: true,
+		done:               make(chan struct{}),
+	}
+}
+
+// execute drives one worker run. bootstrap is nil for a newly-dispatched task;
+// when a finished task is resumed by an interjection, bootstrap carries the
+// previous transcript so the same worker context continues.
+func (m *Manager) execute(tr *taskRun, bootstrap []llm.Message) {
 	defer m.wg.Done()
 	defer m.finishRun(tr)
+	defer tr.stopInterject()
 	if err := os.MkdirAll(tr.workspace, 0o755); err != nil {
 		m.log.Error("create task workspace", "task", tr.task.ID, "err", err)
 		m.closeTask(tr, model.TaskAbnormal, "", "创建工作目录失败: "+err.Error(), nil)
@@ -234,7 +249,10 @@ func (m *Manager) execute(tr *taskRun) {
 		return
 	}
 	tr.runID = runID
-	messages := m.workerMessages(tr.workspace, tr.task.Title, tr.task.Instructions)
+	messages := bootstrap
+	if messages == nil {
+		messages = m.workerMessages(tr.workspace, tr.task.Title, tr.task.Instructions)
+	}
 	m.persistRunProgress(tr, messages, llm.Usage{})
 
 	text, messages, usage, runErr := m.runWorker(ctx, tr, messages, m.cfg.Agent.MaxSteps)
@@ -249,7 +267,7 @@ func (m *Manager) execute(tr *taskRun) {
 		}
 	}
 
-	artifacts := collectArtifacts(tr.workspace, 100)
+	artifacts := collectArtifacts(tr.workspace)
 	m.closeTaskWithRun(tr, runID, status, text, errText, artifacts, usage, messages)
 }
 
@@ -324,6 +342,7 @@ func (m *Manager) finishRun(tr *taskRun) {
 	m.mu.Lock()
 	delete(m.runs, tr.task.ID)
 	m.mu.Unlock()
+	tr.markDone()
 }
 
 // AnswerTask feeds an answer to a worker blocked in ask.
@@ -356,9 +375,6 @@ func (m *Manager) TryBeginUser(sessionID string) bool {
 		return false
 	}
 	w.busy = true
-	w.stopped = false
-	w.stopRequested = false
-	w.stopCurrent = nil
 	return true
 }
 
@@ -373,31 +389,14 @@ func (m *Manager) ReleaseUser(sessionID string) {
 	}
 }
 
-// Stop cancels the frontdesk generation currently running for the session.
-func (m *Manager) Stop(sessionID string) bool {
-	m.mu.Lock()
-	w := m.sessions[sessionID]
-	m.mu.Unlock()
-	if w == nil {
-		return false
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.busy {
-		return false
-	}
-	w.stopped = true
-	if w.stopCurrent != nil {
-		w.stopCurrent()
-	} else {
-		w.stopRequested = true
-	}
-	return true
-}
-
-// Interject forwards a frontdesk message to a running worker. The worker sees
-// it before its next model call, and it also interrupts a pending ask.
+// Interject forwards a frontdesk message to a worker. A running worker sees it
+// before its next model call; a finished worker is resumed with its previous
+// transcript and workspace so the same task can continue.
 func (m *Manager) Interject(ctx context.Context, sessionID, taskID, message string) error {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return errors.New("插话不能为空")
+	}
 	t, err := m.store.GetTask(ctx, taskID)
 	if err != nil {
 		return err
@@ -405,13 +404,143 @@ func (m *Manager) Interject(ctx context.Context, sessionID, taskID, message stri
 	if t == nil || t.SessionID != sessionID {
 		return errors.New("任务不存在")
 	}
-	m.mu.Lock()
-	tr := m.runs[taskID]
-	m.mu.Unlock()
-	if tr == nil {
-		return errors.New("任务不在运行中")
+
+	// Prefer the live in-memory run. If the worker loop has already returned
+	// but the task row is still being finalized, wait for that run to release
+	// its slot and then resume from the persisted transcript.
+	for {
+		m.mu.Lock()
+		tr := m.runs[taskID]
+		m.mu.Unlock()
+		if tr == nil {
+			break
+		}
+		if err := tr.pushInterject(message); err == nil {
+			return nil
+		} else if !errors.Is(err, errInterjectInactive) {
+			return err
+		}
+		select {
+		case <-tr.done:
+			continue
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	return tr.pushInterject(message)
+
+	fresh, err := m.store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.SessionID != sessionID {
+		return errors.New("任务不存在")
+	}
+	switch fresh.Status {
+	case model.TaskFinished, model.TaskAbnormal:
+		return m.resumeTask(ctx, fresh, message)
+	case model.TaskRunning:
+		return errors.New("任务正在收尾，请稍后再试")
+	default:
+		return fmt.Errorf("任务状态为 %s，无法插话", fresh.Status)
+	}
+}
+
+// resumeTask reopens an ended task and starts a new worker run from the latest
+// worker transcript. The task keeps the same id and workspace; only the run
+// context is extended with the frontdesk interjection.
+func (m *Manager) resumeTask(ctx context.Context, task *model.Task, message string) error {
+	if task == nil {
+		return errors.New("任务不存在")
+	}
+	if task.Status == model.TaskAbnormal {
+		// Serialize with the abnormal-task recovery pass. Once the row is
+		// running again it must not append a stale interruption reminder.
+		m.abnormalMu.Lock()
+		defer m.abnormalMu.Unlock()
+		fresh, err := m.store.GetTask(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if fresh == nil || fresh.SessionID != task.SessionID {
+			return errors.New("任务不存在")
+		}
+		task = fresh
+		if task.Status != model.TaskAbnormal && task.Status != model.TaskFinished {
+			return errors.New("任务状态已变化，无法插话")
+		}
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("mebot 正在关闭")
+	}
+	if existing := m.runs[task.ID]; existing != nil {
+		m.mu.Unlock()
+		if err := existing.pushInterject(message); err == nil {
+			return nil
+		}
+		return errors.New("任务正在收尾，请稍后再试")
+	}
+	if len(m.runs) >= m.cfg.Agent.MaxParallelTasks {
+		n := len(m.runs)
+		m.mu.Unlock()
+		return fmt.Errorf("后台任务已满（%d 个在跑），等一个结束再插话", n)
+	}
+	tr := m.newTaskRun(task, task.SessionID)
+	m.runs[task.ID] = tr
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	cleanup := func() {
+		m.mu.Lock()
+		delete(m.runs, task.ID)
+		m.mu.Unlock()
+		tr.stopInterject()
+		tr.markDone()
+		m.wg.Done()
+	}
+
+	messages, err := m.resumeMessages(ctx, task)
+	if err != nil {
+		cleanup()
+		return err
+	}
+	// Put the triggering interjection directly into the resumed transcript.
+	// Additional concurrent interjections stay queued on tr.interject.
+	messages = append(messages, llm.UserText("[前台插话]\n"+message))
+	if err := m.store.ResumeTask(ctx, task.ID); err != nil {
+		cleanup()
+		return err
+	}
+	task.Status = model.TaskRunning
+	task.Result = ""
+	task.Error = ""
+	task.Artifacts = nil
+	task.FinishedAt = 0
+	task.ReportedAt = 0
+	task.InterruptionNoticeAt = 0
+	task.AbnormalNotifiedAt = 0
+	go m.execute(tr, messages)
+	return nil
+}
+
+// resumeMessages loads the latest persisted worker transcript. A missing or
+// malformed transcript falls back to the task's original context rather than
+// preventing the task from continuing.
+func (m *Manager) resumeMessages(ctx context.Context, task *model.Task) ([]llm.Message, error) {
+	_, transcript, err := m.store.LatestAgentRun(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(transcript) != "" {
+		var messages []llm.Message
+		if err := json.Unmarshal([]byte(transcript), &messages); err == nil && len(messages) > 0 {
+			return messages, nil
+		}
+		m.log.Warn("decode resumed worker transcript; starting from original task context", "task", task.ID)
+	}
+	return m.workerMessages(m.taskWorkspace(task.ID), task.Title, task.Instructions), nil
 }
 
 func (m *Manager) ensureWorker(sessionID string) *sessionWorker {
@@ -456,43 +585,23 @@ func (m *Manager) notify(sessionID, text string) bool {
 }
 
 type sessionWorker struct {
-	manager       *Manager
-	sessionID     string
-	ch            chan turn
-	mu            sync.Mutex
-	busy          bool
-	stopped       bool
-	stopRequested bool
-	stopCurrent   context.CancelFunc
+	manager   *Manager
+	sessionID string
+	ch        chan turn
+	mu        sync.Mutex
+	busy      bool
 }
 
-func (w *sessionWorker) beginTurn(cancel context.CancelFunc) {
+func (w *sessionWorker) beginTurn() {
 	w.mu.Lock()
 	w.busy = true
-	w.stopCurrent = cancel
-	if w.stopRequested {
-		w.stopRequested = false
-		w.stopped = true
-		cancel()
-	} else {
-		w.stopped = false
-	}
 	w.mu.Unlock()
 }
 
 func (w *sessionWorker) finishTurn() {
 	w.mu.Lock()
 	w.busy = false
-	w.stopped = false
-	w.stopRequested = false
-	w.stopCurrent = nil
 	w.mu.Unlock()
-}
-
-func (w *sessionWorker) wasStopped() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.stopped
 }
 
 func (w *sessionWorker) run() {
@@ -521,16 +630,10 @@ func (w *sessionWorker) run() {
 func (w *sessionWorker) handleUser(t turn) {
 	m := w.manager
 	ctx, cancel := context.WithCancel(m.ctx)
-	w.beginTurn(cancel)
+	w.beginTurn()
 	defer func() {
 		cancel()
 		w.finishTurn()
-	}()
-	stoppedPersisted := false
-	defer func() {
-		if w.wasStopped() && !stoppedPersisted {
-			m.persistInterruptedFrontdeskTrace(w.sessionID, t.messageID, nil)
-		}
 	}()
 	msg, err := m.store.GetMessage(ctx, t.messageID)
 	if err != nil || msg == nil {
@@ -552,12 +655,6 @@ func (w *sessionWorker) handleUser(t turn) {
 	messages := prompt.BuildPrivate(system, history, images, m.cfg.LLM.Private.Orchestrator.SupportsVision)
 	baseLen := len(messages)
 	text, reasoning, transcript, err := m.runFrontdesk(ctx, session, messages)
-	if w.wasStopped() {
-		m.log.Info("frontdesk turn stopped", "session", w.sessionID)
-		m.persistInterruptedFrontdeskTrace(w.sessionID, t.messageID, transcript[baseLen:])
-		stoppedPersisted = true
-		return
-	}
 	if err != nil {
 		m.log.Error("frontdesk turn failed", "session", w.sessionID, "message", t.messageID, "err", err)
 		m.persistFrontdeskFailureTrace(w.sessionID, t.messageID, transcript[baseLen:], err)
@@ -571,18 +668,12 @@ func (w *sessionWorker) handleUser(t turn) {
 func (w *sessionWorker) handleNotice(text string) {
 	m := w.manager
 	ctx, cancel := context.WithCancel(m.ctx)
-	w.beginTurn(cancel)
+	w.beginTurn()
 	defer func() {
 		cancel()
 		w.finishTurn()
 	}()
-	stoppedPersisted := false
 	var noticeMessageID int64
-	defer func() {
-		if w.wasStopped() && !stoppedPersisted {
-			m.persistInterruptedFrontdeskTrace(w.sessionID, noticeMessageID, nil)
-		}
-	}()
 	session, err := m.store.GetSession(ctx, w.sessionID)
 	if err != nil || session == nil {
 		m.log.Error("load private session", "session", w.sessionID, "err", err)
@@ -601,12 +692,6 @@ func (w *sessionWorker) handleNotice(text string) {
 	}
 	baseLen := len(messages)
 	out, reasoning, transcript, err := m.runFrontdesk(ctx, session, messages)
-	if w.wasStopped() {
-		m.log.Info("frontdesk notice stopped", "session", w.sessionID)
-		m.persistInterruptedFrontdeskTrace(w.sessionID, noticeMessageID, transcript[baseLen:])
-		stoppedPersisted = true
-		return
-	}
 	if err != nil {
 		m.log.Error("frontdesk notice failed", "session", w.sessionID, "notice", truncate(text, 300), "err", err)
 		m.persistFrontdeskFailureTrace(w.sessionID, noticeMessageID, transcript[baseLen:], err)
@@ -625,12 +710,24 @@ func (m *Manager) sendError(ctx context.Context, peerID int64, err error) {
 	if peerID == 0 || err == nil {
 		return
 	}
-	for _, chunk := range splitText("出错了："+err.Error(), 3500) {
-		if _, serr := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(chunk)}); serr != nil {
-			m.log.Error("send error message", "user_id", peerID, "err", serr)
-			return
-		}
+	if serr := m.sendPrivateText(ctx, peerID, "出错了："+err.Error()); serr != nil {
+		m.log.Error("send error message", "user_id", peerID, "err", serr)
 	}
+}
+
+// sendPrivateText sends one private text reply. Long text becomes a
+// merged-forward chat record.
+func (m *Manager) sendPrivateText(ctx context.Context, peerID int64, text string) error {
+	if onebot.ShouldForwardText(text) {
+		forwarder, ok := m.api.(privateForwardSender)
+		if !ok {
+			return errors.New("当前 OneBot 客户端不支持合并转发")
+		}
+		_, err := forwarder.SendPrivateForward(ctx, peerID, m.cfg.BotName, []onebot.Segment{onebot.Text(text)})
+		return err
+	}
+	_, err := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(text)})
+	return err
 }
 
 func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64, text, reasoning string) {
@@ -642,11 +739,9 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 	if strings.TrimSpace(display) == "" {
 		display = text
 	}
-	for _, chunk := range splitText(display, 3500) {
-		if _, err := m.api.SendPrivate(ctx, peerID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
-			m.log.Error("send private reply", "user_id", peerID, "err", err)
-			return
-		}
+	if err := m.sendPrivateText(ctx, peerID, display); err != nil {
+		m.log.Error("send private reply", "user_id", peerID, "err", err)
+		return
 	}
 	msg := &model.Message{
 		SessionID:  sessionID,
@@ -661,8 +756,6 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 		m.log.Error("store private reply", "err", err)
 	}
 }
-
-const stoppedReply = "已停止"
 
 // persistSystemNotice stores a task notification as a normal user-role
 // conversation message so it remains visible in later model turns.
@@ -699,15 +792,6 @@ func (m *Manager) persistFrontdeskFailureTrace(sessionID string, targetMessageID
 	trace = append(trace, llm.UserText("[系统错误]\n"+runErr.Error()))
 	trace = append(trace, llm.Message{Role: "assistant", Content: "出错了：" + runErr.Error()})
 	m.storeFrontdeskTrace(sessionID, targetMessageID, trace)
-}
-
-// persistInterruptedFrontdeskTrace keeps the partial tool-call history of a
-// stopped turn in the model context. It is attached to the user message that
-// triggered the turn, or to the persisted system-notice message.
-func (m *Manager) persistInterruptedFrontdeskTrace(sessionID string, targetMessageID int64, transcript []llm.Message) {
-	transcript = appendInterruptedInstruction(transcript)
-	transcript = append(transcript, llm.Message{Role: "assistant", Content: stoppedReply})
-	m.storeFrontdeskTrace(sessionID, targetMessageID, transcript)
 }
 
 // persistFrontdeskToolTrace keeps successful frontdesk tool calls and their
@@ -937,6 +1021,8 @@ func imageTerminal(status string) bool {
 	return status == model.ImageDone || status == model.ImageDuplicate || status == model.ImageFailed
 }
 
+var errInterjectInactive = errors.New("任务当前不接受插话")
+
 // taskRun is the in-memory handle for one executing task.
 type taskRun struct {
 	task      *model.Task
@@ -946,11 +1032,19 @@ type taskRun struct {
 	mu        sync.Mutex
 	ctx       context.Context
 	interject chan string
+	// acceptingInterject is cleared atomically with the worker loop's final
+	// interjection check. Senders that observe it closed wait for done, then
+	// resume the task from its persisted transcript.
+	acceptingInterject bool
+	done               chan struct{}
+	doneOnce           sync.Once
 }
 
 func (tr *taskRun) pushInterject(message string) error {
-	if tr.interject == nil {
-		return errors.New("任务不支持插话")
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.interject == nil || !tr.acceptingInterject {
+		return errInterjectInactive
 	}
 	select {
 	case tr.interject <- message:
@@ -960,7 +1054,7 @@ func (tr *taskRun) pushInterject(message string) error {
 	}
 }
 
-func (tr *taskRun) drainInterject() []string {
+func (tr *taskRun) drainInterjectLocked() []string {
 	var out []string
 	for {
 		select {
@@ -970,6 +1064,38 @@ func (tr *taskRun) drainInterject() []string {
 			return out
 		}
 	}
+}
+
+func (tr *taskRun) drainInterject() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.drainInterjectLocked()
+}
+
+// finishInterjectLoopEitherDrains checks the queue and atomically closes the
+// acceptance gate when no message is pending. This prevents an interjection
+// from being accepted after the final model response with nobody left to read
+// it.
+func (tr *taskRun) finishInterjectLoopEitherDrains() ([]string, bool) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if notes := tr.drainInterjectLocked(); len(notes) > 0 {
+		return notes, false
+	}
+	tr.acceptingInterject = false
+	return nil, true
+}
+
+func (tr *taskRun) stopInterject() {
+	tr.mu.Lock()
+	tr.acceptingInterject = false
+	tr.mu.Unlock()
+}
+
+func (tr *taskRun) markDone() {
+	tr.doneOnce.Do(func() {
+		close(tr.done)
+	})
 }
 
 func (tr *taskRun) setCtx(ctx context.Context) {
@@ -1010,13 +1136,13 @@ func taskNotice(t *model.Task, status, text, errText string, artifacts []string)
 		b.WriteString("最终报告：\n")
 	}
 	if strings.TrimSpace(text) != "" {
-		b.WriteString(truncate(text, 6000) + "\n")
+		b.WriteString(text + "\n")
 	}
 	if errText != "" {
-		b.WriteString("错误：" + truncate(errText, 1500) + "\n")
+		b.WriteString("错误：" + errText + "\n")
 	}
 	if len(artifacts) > 0 {
-		b.WriteString("产物：\n- " + strings.Join(artifacts[:minInt(len(artifacts), 20)], "\n- ") + "\n")
+		b.WriteString("产物：\n- " + strings.Join(artifacts, "\n- ") + "\n")
 	}
 	b.WriteString("你可以直接回复用户，或用 send_file 交付产物。")
 	return b.String()
@@ -1039,11 +1165,4 @@ func addUsage(a, b llm.Usage) llm.Usage {
 		CompletionTokens: a.CompletionTokens + b.CompletionTokens,
 		TotalTokens:      a.TotalTokens + b.TotalTokens,
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

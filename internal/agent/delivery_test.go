@@ -155,22 +155,19 @@ func TestSendFileRoutesByType(t *testing.T) {
 	}
 }
 
-func TestSendFileFallsBackToFileChannel(t *testing.T) {
+func TestSendFileMediaFailureReturnsError(t *testing.T) {
 	m, fs, session := newFileSender(t)
 	fs.mediaErr = errors.New("image upload rejected")
 
-	got, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(got, "已回退为文件发送") || !strings.Contains(got, "image upload rejected") {
-		t.Fatalf("fallback result = %q", got)
+	_, err := m.sendFile(context.Background(), session, writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "image upload rejected") {
+		t.Fatalf("error = %v", err)
 	}
 	fs.mu.Lock()
 	files := append([]string(nil), fs.files...)
 	fs.mu.Unlock()
-	if len(files) != 1 {
-		t.Fatalf("expected one file upload, got %v", files)
+	if len(files) != 0 {
+		t.Fatalf("unexpected file fallback: %v", files)
 	}
 }
 
@@ -267,18 +264,15 @@ func TestSendFileCaptionDroppedOnFileChannel(t *testing.T) {
 	}
 }
 
-func TestSendFileCaptionDroppedOnFallback(t *testing.T) {
+func TestSendFileCaptionNotPersistedWhenMediaFails(t *testing.T) {
 	m, fs, session := newFileSender(t)
 	fs.mediaErr = errors.New("image upload rejected")
-	got, err := m.sendFile(context.Background(), session,
+	_, err := m.sendFile(context.Background(), session,
 		writeSizedFile(t, t.TempDir(), "a.png", 4), "", "", "看这张图")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(got, "附带的文字没有发出") {
-		t.Fatalf("result = %q", got)
+	if err == nil {
+		t.Fatal("expected media send error")
 	}
 	if text, ok := lastAssistantText(t, m.store, session.ID); ok {
-		t.Fatalf("caption must not be persisted on fallback: %q", text)
+		t.Fatalf("caption must not be persisted when media fails: %q", text)
 	}
 }

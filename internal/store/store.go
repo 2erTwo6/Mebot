@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 
 	"github.com/2erTwo6/mebot/internal/model"
@@ -30,8 +29,7 @@ var migrationFS embed.FS
 // serialized by a single connection to avoid SQLITE_BUSY under personal-scale
 // load.
 type Store struct {
-	db   *sql.DB
-	path string
+	db *sql.DB
 }
 
 // Open opens (and creates if needed) the database, applies migrations and
@@ -57,7 +55,7 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
-	s := &Store{db: db, path: path}
+	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -67,9 +65,6 @@ func Open(path string) (*Store, error) {
 
 // Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
-
-// Path returns the database file path.
-func (s *Store) Path() string { return s.path }
 
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -166,8 +161,6 @@ func firstLine(s string) string {
 // NowMS returns the current Unix time in milliseconds.
 func NowMS() int64 { return time.Now().UnixMilli() }
 
-func newID() string { return uuid.NewString() }
-
 // ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
@@ -209,33 +202,6 @@ func scanSession(row interface{ Scan(...any) error }) (*model.Session, error) {
 	return &v, nil
 }
 
-// ListSessions returns all sessions of a given kind, used by proactive mode
-// when allow_all is enabled.
-func (s *Store) ListSessions(ctx context.Context, kind model.ChatKind) ([]model.Session, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, kind, peer_id, display_name,
-		       last_message_at, last_bot_reply_at, created_at, updated_at
-		FROM sessions WHERE kind = ? ORDER BY updated_at DESC`, string(kind))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []model.Session
-	for rows.Next() {
-		v, err := scanSession(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *v)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) TouchSessionMessage(ctx context.Context, sessionID string, at int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`, at, NowMS(), sessionID)
-	return err
-}
-
 func (s *Store) TouchSessionBotReply(ctx context.Context, sessionID string, at int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET last_bot_reply_at = ?, updated_at = ? WHERE id = ?`, at, NowMS(), sessionID)
 	return err
@@ -257,11 +223,6 @@ func (s *Store) ClearSessionUpTo(ctx context.Context, sessionID string, maxID in
 	return n, nil
 }
 
-// ClearSession deletes the entire message history of one session.
-func (s *Store) ClearSession(ctx context.Context, sessionID string) (int64, error) {
-	return s.ClearSessionUpTo(ctx, sessionID, int64(^uint64(0)>>1))
-}
-
 // MaxMessageID returns the newest message id of a session (0 when empty).
 func (s *Store) MaxMessageID(ctx context.Context, sessionID string) (int64, error) {
 	var max sql.NullInt64
@@ -273,13 +234,6 @@ func (s *Store) MaxMessageID(ctx context.Context, sessionID string) (int64, erro
 		return max.Int64, nil
 	}
 	return 0, nil
-}
-
-// CountMessages returns how many messages a session has.
-func (s *Store) CountMessages(ctx context.Context, sessionID string) (int64, error) {
-	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE session_id = ?`, sessionID).Scan(&n)
-	return n, err
 }
 
 // ---------------------------------------------------------------------------
@@ -402,11 +356,6 @@ func nullableInt64(v *int64) any {
 		return nil
 	}
 	return *v
-}
-
-func (s *Store) UpdateMessagePlatformID(ctx context.Context, messageID, platformMessageID int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE messages SET platform_message_id = ? WHERE id = ?`, platformMessageID, messageID)
-	return err
 }
 
 // SetMessageContextTrace stores model-context messages that should be
@@ -783,6 +732,28 @@ func (s *Store) FinishTask(ctx context.Context, id, status, result, errText stri
 	return err
 }
 
+// ResumeTask reopens an ended task for another worker run. The previous
+// transcript and workspace stay intact; stale final-report state and abnormal
+// recovery flags are cleared so the resumed run is reported normally.
+func (s *Store) ResumeTask(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks
+		SET status = 'running', result = '', error = '', artifacts = '[]',
+		    finished_at = 0, reported_at = 0,
+		    interruption_notice_at = 0, abnormal_notified_at = 0
+		WHERE id = ? AND status <> 'running'`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("task %s is not resumable", id)
+	}
+	return nil
+}
+
 func (s *Store) GetTask(ctx context.Context, id string) (*model.Task, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, id)
 	return scanTask(row)
@@ -844,13 +815,6 @@ func (s *Store) ListTasks(ctx context.Context, sessionID string, limit int) ([]m
 		out = append(out, *t)
 	}
 	return out, rows.Err()
-}
-
-// CountRunningTasks counts tasks that currently hold a worker slot.
-func (s *Store) CountRunningTasks(ctx context.Context) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE status = 'running'`).Scan(&n)
-	return n, err
 }
 
 // MarkRunningTasksAbnormal is called at startup: worker goroutines do not

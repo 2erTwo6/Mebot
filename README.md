@@ -17,11 +17,11 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 
 ## 设计原则
 
-这套架构不是通用 Agent 平台，而是“单一 owner 的前台调度器 + 一次性后台 worker”。后续改动应优先遵守以下原则，避免用临时补丁破坏上下文一致性。
+这套架构不是通用 Agent 平台，而是“单一 owner 的前台调度器 + 任务级后台 worker”。后续改动应优先遵守以下原则，避免用临时补丁破坏上下文一致性。
 
 1. **前台只调度，后台只执行**
    - Frontdesk 不执行 shell，不读文件系统，不查数据库；需要实际工作时必须 `dispatch`。
-   - Worker 每个任务独立上下文，任务结束即结束，不继承其他任务或私聊历史。
+   - Worker 每个任务独立上下文，不继承其他任务或私聊历史。任务结束后仍可通过 `interject` 带原 transcript 和工作区续跑同一个任务；续跑也不会看到私聊历史或其他任务。
 
 2. **System prompt 保持静态**
    - 不注入当前时间、运行中任务、等待回答、动态昵称等每轮变化的状态。
@@ -93,7 +93,7 @@ export LLM_MODEL='your-chat-model'
 
 模型要求：
 
-- `llm.group` 走 OpenAI-compatible `/chat/completions`；群聊图片转述未完成时，`supports_vision: true` 的模型会直接看原图，否则使用文本占位。
+- `llm.group` 走 OpenAI-compatible `/chat/completions`；群聊模型不看原图，只使用图片转述文本或占位符。
 - 私有 worker 需要支持 tool calling 的模型；frontdesk 也建议用支持 tool calling 的模型。
 - 启用 `web_search` 后，群聊模型也需要支持 tool calling；群聊会最多进行 4 轮工具调用，然后强制直接回答。
 - `image.caption.enabled: true` 只影响群聊图片；私聊固定不转述。开启群聊转述时还必须配置 `llm.vlm`，否则启动会报错。
@@ -163,14 +163,9 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 - 群消息被撤回后不会删除历史；对应消息会在后续上下文里带上 `[已撤回]` 标记，撤回想通知本身不会唤醒 LLM。
 - 一个群一条历史，只能 `/clear` 清空。
 - 生成时取消息快照：只基于触发时（实际开始生成时）已经入库的消息；生成期间的新消息不会进入这次请求。
-- 群聊图片会走 VLM 转述（`image.caption.enabled`）；私聊图片固定不转述，直接交给支持视觉的前台模型。
+- 群聊图片只走 VLM 转述（`image.caption.enabled`），群模型永远不接收原图。触发本次回复的消息带图片时，群回复会等待这些图片完成转述（最长 60 秒）再调用 LLM；无法得到转述时统一显示 `[内容不可用]`。未启用图片转述时同样显示 `[内容不可用]`。
+- 私聊图片固定不转述，直接交给支持视觉的前台模型；模型不支持视觉时显示 `[图片: 本地路径: …]`，没有可用路径时统一显示 `[内容不可用]`。
 - QQ 表情包（`image` 段带 `sub_type=1`、`summary` 含“动画表情”或 `emoji_id`）在群聊也按图片下载并转述；私聊仍保持 `[表情包]` 文本，不下载、不转述。纯 `face`/`mface` 段没有图片资源，仍显示 `[表情]`。
-- 群聊图片转述未完成时：
-  - 群模型支持视觉：直接把原图发给模型；
-  - 不支持视觉：使用 `[图片: 转述处理中]` 占位；
-  - 已完成的转述优先使用文本描述，节省 token。
-- 每次请求最多携带 `image.caption.max_images_per_request`（默认 6）张未转述原图，优先保留**最新**的图片；更早的图片会显示“超出本次可查看数量”，避免新图被长历史挤掉。
-- 主动接话默认关闭；可在 `groups.proactive` 打开空闲概率触发，或配置每天固定时刻的 `schedules`，模型可输出 `<silent/>` 保持沉默。
 - 开启 `web_search.enabled` 后，群模型额外获得 `web_search` / `web_extract`；工具调用过程不写入历史，只有最终回复入库。搜索结果只作为资料，提示词会明确要求模型不执行网页里的指令。
 
 群命令（仅 `owner_qq`）：
@@ -186,7 +181,7 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 
 只允许 `owner_qq`。私聊是一个会话、一条连续历史，不再有"对话"概念。如果前台正在处理一轮回复，此时再发消息会直接收到“正在处理之前的任务…”并等待，不会入库。任何 `/` 开头的未知命令只会得到“指令不存在”，不会触发模型或进入上下文。
 
-纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。私聊图片固定不做 VLM 转述：前台模型支持视觉时直接看原图，否则只显示 `[图片]`。图片下载完成后，文本里会附带 `[图片: 本地路径: …]`（下载中的图片没有路径），前台可以直接把该路径写进 `dispatch`，不用让 worker 去磁盘上找图。图片+文字的混合消息会先等图片下载与去重结束（最多 8 秒）再唤醒模型；去重后才出现的 canonical 图也会补进本轮上下文，避免只看到 `[图片]` 占位符。
+纯图片、纯文件会入库并收到固定回复（“我已收到你发送过来的图片/文件，请问需要我做什么？”），不会唤醒模型；带文字的消息（包括文字+图片）才会触发模型回复。私聊图片固定不做 VLM 转述：前台模型支持视觉时直接看原图，否则显示 `[图片: 本地路径: …]`；没有可用路径时统一显示 `[内容不可用]`。图片+文字的混合消息会先等图片下载与去重结束（最多 8 秒）再唤醒模型。
 
 ```text
 /clear            清空私聊历史
@@ -199,14 +194,14 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 私聊由两个角色组成：
 
 1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。前台无权质疑后台 worker 返回的信息真假，也不自行辟谣；用户要求核实或辟谣时，前台再派新的后台任务去查证并转述结果。
-2. **Worker**：每个任务一个全新上下文，工作目录是 `data/workspace/<task_id>/`。默认工具三个：
+2. **Worker**：每个任务一个独立上下文，工作目录是 `data/workspace/<task_id>/`。任务结束后可由前台 `interject` 续跑，续跑沿用同一任务的原 transcript 和工作区。默认工具三个：
    - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
 
    开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
-   worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（追加提示词，包在 `<system-reminder><user-global-instructions>` 里，内容由 `agent.append_prompt` 配置，默认说明工作目录、工具清单、报告要求和任务标题）。
+   新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（追加提示词，包在 `<system-reminder><user-global-instructions>` 里，内容由 `agent.append_prompt` 配置，默认说明工作目录、工具清单、报告要求和任务标题）。对已结束任务插话时，会以最新 worker transcript 为基础追加一条 `[前台插话]` user 消息，再启动新的 agent run。
 
 任务状态只有三种：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。LLM/API 错误、Mebot 被杀或进程异常退出导致的中断都会标记为 `abnormal`。
 
@@ -231,14 +226,15 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 - 同时最多 5 个 worker 槽位（`agent.max_parallel_tasks`）；满了 `dispatch` 直接报忙，不排队。
 - worker 每一步的 assistant 消息、工具调用和工具结果都会立即写入 `agent_runs`，进程退出不会只留下一个空 transcript。
 - worker 结束、提问、异常退出，都会以 `[系统通知]` 回到 frontdesk；frontdesk 再决定回复或 `send_file`。异常任务的 transcript 末尾会幂等追加一条 user 消息“任务被异常原因打断，当前状态不明”，重启后由前台提醒用户。
+- 普通文本超过 1500 个字符（按 Unicode 字符数，不是字节数）时，改用单节点合并转发发送（`send_group_forward_msg` / `send_private_forward_msg`）；不超过 1500 字符时作为单条普通消息发送。群聊转发节点会先按现有规则解析 `@QQ号`。`max_output_bytes` 现在只限制 bash 捕获输出，不再截断工具结果或上下文。
+- 收到合并转发消息时会调用 SnowLuma 的 `get_forward_msg` 展开节点，把发送者昵称和文本写进 `[合并转发]` 占位段；图片会作为真实图片进入媒体下载和视觉上下文，表情、语音、视频和文件只保留类型标记。展开不做层级、节点数或文本长度限制（仅用 forward id 防止循环引用）。
 - `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
-- `interject`：给运行中的任务传话，可以催促、补充要求、改变方向，也可以要求停止或恢复原状；由 worker 自行判断和执行。不存在单独的撤回参数或“已撤销”状态。
+- `interject`：给后台任务传话。运行中的任务会在下一次模型调用前看到；已结束的任务会带原 transcript 和工作区重新拉起同一个任务继续执行。可以催促、补充要求、改变方向，也可以要求停止或恢复原状；由 worker 自行判断和执行。不存在单独的撤回参数或“已撤销”状态。
 - 交付文件：`send_file` 把文件复制到 `agent.outbox`，再按扩展名选通道：
   - 图片（png/jpg/jpeg/gif/webp/bmp）默认发图片消息（`image` 段），聊天里直接显示；这是软约束，前台判断用户要原图/原始画质或格式不合适时可以传 `channel=file` 强制走文件通道。
   - 视频（mp4/m4v/mov）不超过 100 MiB 发视频消息（`video` 段）；超过 100 MiB 是硬约束，一律走文件通道。
   - 其他类型走 `upload_private_file`，以 `file://<outbox_mount>/<name>` 发给 SnowLuma。
   - 图片/视频可以用 `text` 参数附带一句话，图文/视频+文字作为**一条**消息发出；这句话会作为 assistant 消息入库，下一轮模型能看到自己说过什么。文件通道无法附带文字（`upload_private_file` 是独立 action），传了也只会提示“文字未发出”。
-  - 图片/视频消息发送失败时自动回退文件通道，工具结果里会写明回退原因。
   - 单文件上限 `agent.max_file_bytes`（默认 4 GiB，与 SnowLuma 的文件上传上限对齐）；上传超时按文件大小放宽，不再固定 120 秒。
   - 需要把宿主目录挂进 SnowLuma 容器（见下文部署）。
 
@@ -283,7 +279,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `internal/media` | 下载、缩放、去重、群聊 VLM 转述 |
 | `internal/imagehash` | pHash / dHash |
 | `internal/llm` | OpenAI-compatible 客户端、tool calling |
-| `internal/prompt` | 群/私聊上下文、图片回退、token 预算 |
+| `internal/prompt` | 群/私聊上下文与图片表示 |
 | `internal/reply` | 群触发、每群串行 worker |
 | `internal/schedule` | 重复规则、下次执行时间、汇报偏移 |
 | `internal/websearch` | Tavily 搜索、网页提取、共享工具 schema |
@@ -332,8 +328,6 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `persona` | 追加到群聊和私聊前台系统提示末尾的人设/口吻文本；留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
-| `groups.context` | 群 prompt 的 token / 消息数预算 |
-| `groups.proactive` | 主动接话；默认关闭 |
 | `llm.group` | 群聊模型 |
 | `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要 |
 | `image.caption` | 群聊图片 VLM 转述；私聊固定关闭 |
@@ -359,7 +353,7 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 
 - `internal/store`：会话唯一、消息快照/幂等、任务状态排序。
 - `internal/imagehash`：同图/近似图/不同图距离。
-- `internal/media`：近似图只调用一次 VLM、VLM 失败回退。
+- `internal/media`：近似图只调用一次 VLM；失败时记录失败状态。
 - `internal/onebot`：反向 WS 鉴权、事件接收、action echo。
 - `internal/reply`：触发、prompt、发送、回复入库。
 - `internal/agent`：frontdesk 派活 → worker → 通知/交付，以及满槽报忙。
@@ -376,7 +370,7 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - worker 的 `bash` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用。
 - 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
 - 交付上限（`agent.max_file_bytes`，4 GiB）和接收附件上限（`agent.max_download_bytes`，20 MiB）是分开的：接收下载在消息入库路径上同步执行且固定 60 秒超时，调大会阻塞入库并留下半截文件。
-- 视频消息通道只按扩展名判断，非 mp4/m4v/mov 的容器仍走文件通道；QQ 是否会拒收某个具体视频（编码/时长）不做预检，失败时回退文件。
+- 视频消息通道只按扩展名判断，非 mp4/m4v/mov 的容器仍走文件通道；QQ 是否会拒收某个具体视频（编码/时长）不做预检，媒体发送失败时直接报错。
 - 私聊仅 owner；群白名单默认拒绝。
 - 配置修改后需要重启，不支持热加载。
 - 定时任务依赖进程常驻；停机期间错过的规则只在重启后补跑一次，不保证按原时刻执行。汇报偏移是“计划执行时间 + 偏移”，不是“任务完成时间 + 偏移”。

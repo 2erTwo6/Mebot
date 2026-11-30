@@ -13,7 +13,6 @@ const (
 	// Group chat should stay snappy: a search plus an extract is already two
 	// tool rounds, so four leaves room for a correction without looping.
 	maxGroupToolSteps = 4
-	maxGroupToolBytes = 12000
 	// A tool-enabled group turn gets a hard budget so a slow search or a
 	// tool-happy model cannot block the group queue for many minutes.
 	groupToolTimeout = 3 * time.Minute
@@ -56,7 +55,7 @@ func (w *groupWorker) completeGroup(ctx context.Context, messages []llm.Message,
 			if err != nil {
 				result = "工具执行失败: " + err.Error()
 			}
-			messages = append(messages, llm.ToolResult(call.ID, truncateBytes(result, maxGroupToolBytes)))
+			messages = append(messages, llm.ToolResult(call.ID, result))
 		}
 	}
 	messages = append(messages, llm.UserText("请基于以上工具结果直接回答群友，不要再调用工具。"))

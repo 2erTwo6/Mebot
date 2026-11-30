@@ -74,7 +74,6 @@ func newWebhookTestApp(t *testing.T) (*App, *store.Store, *webhookSender, contex
 			Allow:    []int64{123},
 			Triggers: config.TriggerConfig{Mention: true, ReplyToBot: true},
 			Reply:    config.ReplyConfig{Cooldown: 0},
-			Context:  config.ContextConfig{MaxMessages: 100},
 		},
 		LLM: config.LLMConfig{
 			Group: config.Endpoint{BaseURL: llmSrv.URL, Model: "g", Timeout: config.Duration(5 * time.Second)},

@@ -82,14 +82,12 @@ type OneBotConfig struct {
 	ReadLimit   int64  `yaml:"read_limit"`
 }
 
-// GroupsConfig controls group ACLs, triggers and context budget.
+// GroupsConfig controls group ACLs, triggers and reply behavior.
 type GroupsConfig struct {
-	Allow     []int64         `yaml:"allow"`
-	AllowAll  bool            `yaml:"allow_all"`
-	Triggers  TriggerConfig   `yaml:"triggers"`
-	Reply     ReplyConfig     `yaml:"reply"`
-	Context   ContextConfig   `yaml:"context"`
-	Proactive ProactiveConfig `yaml:"proactive"`
+	Allow    []int64       `yaml:"allow"`
+	AllowAll bool          `yaml:"allow_all"`
+	Triggers TriggerConfig `yaml:"triggers"`
+	Reply    ReplyConfig   `yaml:"reply"`
 }
 
 // TriggerConfig selects the events that wake the group model.
@@ -106,30 +104,6 @@ type ReplyConfig struct {
 	Quote    bool     `yaml:"quote"`
 	AtSender bool     `yaml:"at_sender"`
 	Cooldown Duration `yaml:"cooldown"`
-}
-
-// ContextConfig bounds how many recent group messages are loaded.
-type ContextConfig struct {
-	MaxMessages int `yaml:"max_messages"`
-}
-
-// ProactiveConfig controls optional idle-time group participation.
-type ProactiveConfig struct {
-	Enabled       bool             `yaml:"enabled"`
-	CheckInterval Duration         `yaml:"check_interval"`
-	ActiveWindow  string           `yaml:"active_window"`
-	MinRecent     Duration         `yaml:"min_recent"`
-	Cooldown      Duration         `yaml:"cooldown"`
-	Probability   float64          `yaml:"probability"`
-	DailyCap      int              `yaml:"daily_cap"`
-	Schedules     []ScheduleConfig `yaml:"schedules"`
-}
-
-// ScheduleConfig is a daily wall-clock proactive trigger for every allowed
-// group. The model can still answer <silent/>.
-type ScheduleConfig struct {
-	At   string `yaml:"at"`
-	Hint string `yaml:"hint"`
 }
 
 // LLMConfig holds the models used for each role.
@@ -165,12 +139,11 @@ type ImageConfig struct {
 
 // CaptionConfig controls the VLM transcriber.
 type CaptionConfig struct {
-	Enabled             bool   `yaml:"enabled"`
-	Concurrency         int    `yaml:"concurrency"`
-	Retries             int    `yaml:"retries"`
-	Prompt              string `yaml:"prompt"`
-	MaxImagesPerRequest int    `yaml:"max_images_per_request"`
-	VisionMaxEdge       int    `yaml:"vision_max_edge"`
+	Enabled       bool   `yaml:"enabled"`
+	Concurrency   int    `yaml:"concurrency"`
+	Retries       int    `yaml:"retries"`
+	Prompt        string `yaml:"prompt"`
+	VisionMaxEdge int    `yaml:"vision_max_edge"`
 }
 
 // DedupConfig controls perceptual hash matching.
@@ -224,7 +197,9 @@ type AgentConfig struct {
 	AskTimeout       Duration `yaml:"ask_timeout"`
 	// RevokeSteps is accepted for backward compatibility with older configs.
 	// Revoke/restore runs no longer exist; interject is the sole control path.
-	RevokeSteps    int `yaml:"revoke_steps"`
+	RevokeSteps int `yaml:"revoke_steps"`
+	// MaxOutputBytes caps captured bash stdout+stderr. LLM tool results are not
+	// truncated.
 	MaxOutputBytes int `yaml:"max_output_bytes"`
 	// MaxFileBytes caps send_file delivery. The default matches the protocol
 	// side's 4 GiB upload ceiling.
@@ -377,18 +352,6 @@ func defaults() *Config {
 				Quote:    true,
 				Cooldown: Duration(8 * time.Second),
 			},
-			Context: ContextConfig{
-				MaxMessages: 300,
-			},
-			Proactive: ProactiveConfig{
-				Enabled:       false,
-				CheckInterval: Duration(time.Minute),
-				ActiveWindow:  "09:00-23:00",
-				MinRecent:     Duration(30 * time.Minute),
-				Cooldown:      Duration(2 * time.Hour),
-				Probability:   0.15,
-				DailyCap:      3,
-			},
 		},
 		LLM: LLMConfig{
 			Group: Endpoint{Timeout: Duration(120 * time.Second)},
@@ -402,11 +365,10 @@ func defaults() *Config {
 			MaxBytes:        20 << 20,
 			DownloadTimeout: Duration(30 * time.Second),
 			Caption: CaptionConfig{
-				Enabled:             true,
-				Concurrency:         1,
-				Retries:             2,
-				MaxImagesPerRequest: 6,
-				VisionMaxEdge:       1568,
+				Enabled:       true,
+				Concurrency:   1,
+				Retries:       2,
+				VisionMaxEdge: 1568,
 				Prompt: "请用中文客观描述这张图片，供无法看到图片的聊天模型使用。" +
 					"保留图中可读的文字；说明主体、场景、动作和显著细节；不超过200字；" +
 					"不要猜测人物身份，不要输出 Markdown。",
@@ -484,31 +446,6 @@ func (c *Config) Validate() error {
 	if c.Groups.Reply.Cooldown < 0 {
 		return fmt.Errorf("groups.reply.cooldown must not be negative")
 	}
-	if c.Groups.Context.MaxMessages <= 0 {
-		c.Groups.Context.MaxMessages = 300
-	}
-	if c.Groups.Proactive.CheckInterval <= 0 {
-		c.Groups.Proactive.CheckInterval = Duration(time.Minute)
-	}
-	if c.Groups.Proactive.Probability < 0 || c.Groups.Proactive.Probability > 1 {
-		return fmt.Errorf("groups.proactive.probability must be between 0 and 1")
-	}
-	if c.Groups.Proactive.ActiveWindow == "" {
-		c.Groups.Proactive.ActiveWindow = "09:00-23:00"
-	}
-	if _, _, err := ParseActiveWindow(c.Groups.Proactive.ActiveWindow); err != nil {
-		return fmt.Errorf("groups.proactive.active_window: %w", err)
-	}
-	if c.Groups.Proactive.DailyCap < 0 {
-		return fmt.Errorf("groups.proactive.daily_cap must not be negative")
-	}
-	for i := range c.Groups.Proactive.Schedules {
-		at := strings.TrimSpace(c.Groups.Proactive.Schedules[i].At)
-		if _, err := time.Parse("15:04", at); err != nil {
-			return fmt.Errorf("groups.proactive.schedules[%d].at must be HH:MM: %w", i, err)
-		}
-		c.Groups.Proactive.Schedules[i].At = at
-	}
 	if c.Image.MaxBytes <= 0 {
 		c.Image.MaxBytes = 20 << 20
 	}
@@ -517,9 +454,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Image.Caption.Concurrency <= 0 {
 		c.Image.Caption.Concurrency = 1
-	}
-	if c.Image.Caption.MaxImagesPerRequest <= 0 {
-		c.Image.Caption.MaxImagesPerRequest = 6
 	}
 	if c.Image.Caption.VisionMaxEdge <= 0 {
 		c.Image.Caption.VisionMaxEdge = 1568
@@ -736,28 +670,3 @@ func (c *Config) MediaDir() string { return filepath.Join(c.DataDir, "media") }
 
 // DBPath returns the SQLite file path.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "mebot.db") }
-
-// ParseActiveWindow parses "HH:MM-HH:MM" into minutes since midnight. Windows
-// that cross midnight (for example 22:00-02:00) are supported.
-func ParseActiveWindow(window string) (start, end int, err error) {
-	parts := strings.Split(window, "-")
-	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("want HH:MM-HH:MM")
-	}
-	parse := func(s string) (int, error) {
-		t, err := time.Parse("15:04", strings.TrimSpace(s))
-		if err != nil {
-			return 0, err
-		}
-		return t.Hour()*60 + t.Minute(), nil
-	}
-	start, err = parse(parts[0])
-	if err != nil {
-		return 0, 0, err
-	}
-	end, err = parse(parts[1])
-	if err != nil {
-		return 0, 0, err
-	}
-	return start, end, nil
-}

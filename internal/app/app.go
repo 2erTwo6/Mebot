@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/2erTwo6/mebot/internal/agent"
 	"github.com/2erTwo6/mebot/internal/config"
@@ -94,6 +93,7 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 		a.log.Debug("skip unsupported message", "err", err)
 		return
 	}
+	a.expandForwards(ctx, p)
 	switch p.Kind {
 	case model.ChatGroup:
 		a.handleGroup(ctx, p)
@@ -253,11 +253,14 @@ func mediaAck(parts []model.Part) string {
 // sendFixedReply sends a canned reply and records it so the next model turn
 // sees the acknowledgement in history.
 func (a *App) sendFixedReply(ctx context.Context, session *model.Session, text string) {
-	for _, chunk := range splitText(text, 3500) {
-		if _, err := a.onebot.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
-			a.log.Error("send private ack", "user_id", session.PeerID, "err", err)
+	if onebot.ShouldForwardText(text) {
+		if _, err := a.onebot.SendPrivateForward(ctx, session.PeerID, a.cfg.BotName, []onebot.Segment{onebot.Text(text)}); err != nil {
+			a.log.Error("send private ack forward", "user_id", session.PeerID, "err", err)
 			return
 		}
+	} else if _, err := a.onebot.SendPrivate(ctx, session.PeerID, []onebot.Segment{onebot.Text(text)}); err != nil {
+		a.log.Error("send private ack", "user_id", session.PeerID, "err", err)
+		return
 	}
 	now := time.Now().UnixMilli()
 	msg := &model.Message{
@@ -275,7 +278,15 @@ func (a *App) sendFixedReply(ctx context.Context, session *model.Session, text s
 
 // hasReplyText reports whether a message carries visible text worth waking the
 // model for. Pure images and pure files are stored as context only.
+func (a *App) groupImageCaptionEnabled() bool {
+	return a.cfg != nil && a.cfg.Image.Caption.Enabled &&
+		a.cfg.LLM.VLM.BaseURL != "" && a.cfg.LLM.VLM.Model != ""
+}
+
 func hasReplyText(p *onebot.Parsed) bool {
+	if p.ForwardExpanded {
+		return true
+	}
 	for _, part := range p.Parts {
 		if part.Type == model.PartText && strings.TrimSpace(part.Text) != "" {
 			return true
@@ -321,8 +332,14 @@ func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *mode
 	}
 	msg.ID = id
 	if inserted {
-		for _, asset := range assets {
-			a.media.EnqueueDownload(asset.ID)
+		// Group models only consume captions. If captioning is not configured,
+		// there is no reason to download group images; leaving the asset pending
+		// renders as a placeholder in the prompt.
+		enqueue := session.Kind != model.ChatGroup || a.groupImageCaptionEnabled()
+		if enqueue {
+			for _, asset := range assets {
+				a.media.EnqueueDownload(asset.ID)
+			}
 		}
 	}
 	return msg, inserted, nil
@@ -461,43 +478,27 @@ func (a *App) statusText() string {
 // ---------------------------------------------------------------------------
 
 func (a *App) sendGroup(ctx context.Context, groupID int64, text string) {
-	for _, chunk := range splitText(text, 3500) {
-		if _, err := a.onebot.SendGroup(ctx, groupID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
-			a.log.Error("send group text", "group_id", groupID, "err", err)
-			return
+	if onebot.ShouldForwardText(text) {
+		if _, err := a.onebot.SendGroupForward(ctx, groupID, a.cfg.BotName, []onebot.Segment{onebot.Text(text)}); err != nil {
+			a.log.Error("send group forward", "group_id", groupID, "err", err)
 		}
+		return
+	}
+	if _, err := a.onebot.SendGroup(ctx, groupID, []onebot.Segment{onebot.Text(text)}); err != nil {
+		a.log.Error("send group text", "group_id", groupID, "err", err)
 	}
 }
 
 func (a *App) sendPrivate(ctx context.Context, userID int64, text string) {
-	for _, chunk := range splitText(text, 3500) {
-		if _, err := a.onebot.SendPrivate(ctx, userID, []onebot.Segment{onebot.Text(chunk)}); err != nil {
-			a.log.Error("send private text", "user_id", userID, "err", err)
-			return
+	if onebot.ShouldForwardText(text) {
+		if _, err := a.onebot.SendPrivateForward(ctx, userID, a.cfg.BotName, []onebot.Segment{onebot.Text(text)}); err != nil {
+			a.log.Error("send private forward", "user_id", userID, "err", err)
 		}
+		return
 	}
-}
-
-func splitText(s string, maxBytes int) []string {
-	if maxBytes <= 0 {
-		maxBytes = 3500
+	if _, err := a.onebot.SendPrivate(ctx, userID, []onebot.Segment{onebot.Text(text)}); err != nil {
+		a.log.Error("send private text", "user_id", userID, "err", err)
 	}
-	var out []string
-	for len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		if cut == 0 {
-			cut = maxBytes
-		}
-		out = append(out, strings.TrimSpace(s[:cut]))
-		s = s[cut:]
-	}
-	if strings.TrimSpace(s) != "" {
-		out = append(out, strings.TrimSpace(s))
-	}
-	return out
 }
 
 func shortID(id string) string {

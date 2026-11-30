@@ -104,16 +104,6 @@ func TestDurationAcceptsSecondsInteger(t *testing.T) {
 	}
 }
 
-func TestParseActiveWindow(t *testing.T) {
-	start, end, err := ParseActiveWindow("09:30-23:15")
-	if err != nil || start != 9*60+30 || end != 23*60+15 {
-		t.Fatalf("start=%d end=%d err=%v", start, end, err)
-	}
-	if _, _, err := ParseActiveWindow("bad"); err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestNoTimeoutEndpoints(t *testing.T) {
 	raw := `
 owner_qq: 1
