@@ -143,9 +143,19 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	if req.Model == "" {
 		req.Model = c.model
 	}
+	// Some OpenAI-compatible providers reject a message whose content is
+	// null. Assistant tool-call messages commonly come from persisted traces
+	// with no text, so normalize those to an empty string before sending.
+	messages := make([]Message, len(req.Messages))
+	copy(messages, req.Messages)
+	for i := range messages {
+		if messages[i].Content == nil {
+			messages[i].Content = ""
+		}
+	}
 	body := apiRequest{
 		Model:    req.Model,
-		Messages: req.Messages,
+		Messages: messages,
 		Tools:    req.Tools,
 	}
 	payload, err := json.Marshal(body)

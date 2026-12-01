@@ -69,6 +69,43 @@ func TestCompleteToolCallsAndVisionParts(t *testing.T) {
 	}
 }
 
+func TestCompleteNormalizesNilMessageContent(t *testing.T) {
+	var got []map[string]any
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		got = body.Messages
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+	})
+	_, err := c.Complete(context.Background(), Request{Messages: []Message{
+		UserText("hi"),
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Type: "function"}}},
+		ToolResult("c1", "done"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("messages = %#v", got)
+	}
+	for i, msg := range got {
+		content, ok := msg["content"]
+		if !ok {
+			t.Fatalf("message %d content missing: %#v", i, msg)
+		}
+		if content == nil {
+			t.Fatalf("message %d content is nil: %#v", i, msg)
+		}
+	}
+	if got[1]["content"] != "" {
+		t.Fatalf("assistant tool-call content = %#v", got[1]["content"])
+	}
+}
+
 func TestRetryOnServerError(t *testing.T) {
 	var calls atomic.Int32
 	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {

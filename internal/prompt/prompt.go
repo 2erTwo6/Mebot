@@ -341,11 +341,9 @@ func appendContextTrace(out []llm.Message, raw string) []llm.Message {
 	for _, t := range trace {
 		msg := llm.Message{
 			Role:             t.Role,
+			Content:          t.Content,
 			ReasoningContent: t.ReasoningContent,
 			ToolCallID:       t.ToolCallID,
-		}
-		if t.Content != "" {
-			msg.Content = t.Content
 		}
 		for _, call := range t.ToolCalls {
 			msg.ToolCalls = append(msg.ToolCalls, llm.ToolCall{

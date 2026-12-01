@@ -159,6 +159,42 @@ func TestBuildPrivateReplaysInterruptedToolTrace(t *testing.T) {
 	}
 }
 
+func TestBuildPrivateReplaysEmptyToolCallContentAsString(t *testing.T) {
+	trace := []model.ContextTraceMessage{
+		{Role: "assistant", ToolCalls: []model.ContextTraceToolCall{{
+			ID: "call_1", Type: "function", Name: "bash", Arguments: `{"command":"true"}`,
+		}}},
+		{Role: "tool", ToolCallID: "call_1", Content: "执行完成"},
+	}
+	raw, err := json.Marshal(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := []model.Message{{
+		Role:         "user",
+		Parts:        []model.Part{{Type: model.PartText, Text: "执行任务"}},
+		ContextTrace: string(raw),
+	}}
+	out := BuildPrivate("sys", msgs, nil, false)
+	if len(out) < 4 {
+		t.Fatalf("messages = %#v", out)
+	}
+	assistant := out[2]
+	if assistant.Role != "assistant" || len(assistant.ToolCalls) != 1 {
+		t.Fatalf("assistant tool call = %#v", assistant)
+	}
+	if assistant.Content == nil {
+		t.Fatal("assistant tool-call content is nil")
+	}
+	body, err := json.Marshal(assistant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"content":""`) {
+		t.Fatalf("message content must be serialized as an empty string: %s", body)
+	}
+}
+
 func TestUserMessagesCarryBeijingTimestamps(t *testing.T) {
 	ts := time.Date(2026, 11, 28, 12, 15, 42, 0, time.UTC).UnixMilli()
 	expected := "时间: 2026-11-28 20:15:42 北京时间"
