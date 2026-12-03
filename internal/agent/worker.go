@@ -239,7 +239,7 @@ func (m *Manager) execWorkerTool(ctx context.Context, tr *taskRun, handlers map[
 			m.log.Warn("record bash call", "task", tr.task.ID, "err", err)
 		}
 		timeout := time.Duration(args.TimeoutSeconds) * time.Second
-		out, err := runBash(ctx, tr.workspace, args.Command, timeout, m.cfg.Agent.MaxOutputBytes)
+		out, err := m.runBash(ctx, tr.workspace, args.Command, timeout)
 		return out, "", err
 	case "read_image":
 		var args struct {
@@ -402,7 +402,12 @@ func readImageAsTool(path string) (string, string, error) {
 }
 
 // runBash executes one shell command in dir and never survives its timeout.
-func runBash(ctx context.Context, dir, command string, timeout time.Duration, maxOut int) (string, error) {
+// Unless the host cannot create systemd scopes, the command runs inside its
+// own transient scope with a memory cap, so a runaway command dies alone
+// instead of dragging mebot.service and every running task into an OOM
+// restart (see execscope.go).
+func (m *Manager) runBash(ctx context.Context, dir, command string, timeout time.Duration) (string, error) {
+	maxOut := m.cfg.Agent.MaxOutputBytes
 	if maxOut <= 0 {
 		maxOut = 32768
 	}
@@ -413,7 +418,8 @@ func runBash(ctx context.Context, dir, command string, timeout time.Duration, ma
 	_ = os.MkdirAll(tmp, 0o755)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/bash", "-lc", command)
+	spawn := m.bashScope.command(command, m.bashMemMax)
+	cmd := exec.CommandContext(ctx, spawn.argv[0], spawn.argv[1:]...)
 	cmd.Dir = dir
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
@@ -431,10 +437,14 @@ func runBash(ctx context.Context, dir, command string, timeout time.Duration, ma
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
+		// The scope owns every descendant; the process-group kill is the
+		// backstop for hosts without systemd containment.
+		m.bashScope.kill(spawn.unit)
 		if cmd.Process == nil {
 			return nil
 		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return nil
 	}
 	buf := &cappedBuffer{max: maxOut}
 	cmd.Stdout = buf
@@ -450,6 +460,13 @@ func runBash(ctx context.Context, dir, command string, timeout time.Duration, ma
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				sig := status.Signal()
+				if m.bashMemMax > 0 && (sig == syscall.SIGKILL || sig == syscall.SIGTERM) {
+					return out, fmt.Errorf("命令被信号 %s 终止：可能是超过了 agent.bash_memory_max（%d 字节）的内存上限，或被系统 OOM killer 选中；需要更多内存时调大该配置", sig, m.bashMemMax)
+				}
+				return out, fmt.Errorf("命令被信号 %s 终止", sig)
+			}
 			return out, fmt.Errorf("exit status %d", exitErr.ExitCode())
 		}
 		return out, err

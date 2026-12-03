@@ -202,6 +202,11 @@ type AgentConfig struct {
 	// MaxOutputBytes caps captured bash stdout+stderr. LLM tool results are not
 	// truncated.
 	MaxOutputBytes int `yaml:"max_output_bytes"`
+	// BashMemoryMax caps the memory of each worker bash command. Commands run in
+	// their own systemd scope, so exceeding the cap kills that command rather
+	// than the whole bot. 0 selects an automatic cap (60% of physical memory);
+	// a negative value disables the cap; a positive value is bytes.
+	BashMemoryMax int64 `yaml:"bash_memory_max"`
 	// MaxFileBytes caps send_file delivery. The default matches the protocol
 	// side's 4 GiB upload ceiling.
 	MaxFileBytes int64 `yaml:"max_file_bytes"`
@@ -403,6 +408,7 @@ func defaults() *Config {
 			TaskTimeout:      0,
 			AskTimeout:       Duration(30 * time.Minute),
 			MaxOutputBytes:   32768,
+			BashMemoryMax:    0,
 			MaxFileBytes:     DefaultMaxFileBytes,
 			MaxDownloadBytes: DefaultMaxDownloadBytes,
 		},
@@ -478,6 +484,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.MaxOutputBytes <= 0 {
 		c.Agent.MaxOutputBytes = 32768
+	}
+	if c.Agent.BashMemoryMax < 0 {
+		c.Agent.BashMemoryMax = -1
 	}
 	if c.Agent.MaxFileBytes <= 0 {
 		c.Agent.MaxFileBytes = DefaultMaxFileBytes

@@ -216,6 +216,8 @@ description: 一句话说明什么时候该用这个技能。
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
 
+   每条 `bash` 命令都在独立的 systemd 瞬态 scope 里执行（`systemd-run --scope`），内存上限由 `agent.bash_memory_max` 控制（默认自动取物理内存的 60%，`-1` 关闭，正数为字节），该 scope 同时禁用 swap（`MemorySwapMax=0`），避免 zram 把内存压力伪装成可用内存。超限时内核只杀掉这条命令所在的 cgroup，worker 收到信号终止的错误并可以继续；不会再像以前那样在 `mebot.service` 的 cgroup 里 OOM、被 systemd 判定服务失败而重启整个 bot、连带打断所有并行任务。systemd 不可用（非 Linux、找不到 `systemd-run`、或无法创建带内存上限的 scope）时自动回退为普通子进程，启动日志会写明回退原因。
+
    开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
    新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（固定任务说明：工作目录、工具清单、报告要求、代理提示和任务标题，写在代码里不可配置；其后可选追加 `agent.append_prompt` 里的用户要求，包在 `<user-global-instructions>` 里，默认空；最后是框架生成的 `<skills>` 技能列表）。对已结束任务插话时，会以最新 worker transcript 为基础追加一条 `[前台插话]` user 消息，再启动新的 agent run。
@@ -385,6 +387,7 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - Mebot 停机期间的消息不会回填。
 - frontdesk 没有 `bash`、`ls`、`tree`、`cat` 等执行或读取工具，也没有 `web_search` / `web_extract`；需要查看文件、执行命令、写文件或联网时必须派给后台 worker。
 - worker 的 `bash` 不是安全沙箱：它限制工作目录，但 shell 本身仍可访问系统文件。只允许 owner 私聊使用。
+- `agent.bash_memory_max` 只管单条 bash 命令，不管 Mebot 进程本身；它也是软上限——命令若派生出不属于该 scope 的进程（正常路径下不会），这部分内存不受约束。
 - 文件交付依赖 SnowLuma 容器挂载 outbox；base64 回退没有实现，未挂载时会直接报错。
 - 交付上限（`agent.max_file_bytes`，4 GiB）和接收附件上限（`agent.max_download_bytes`，20 MiB）是分开的：接收下载在消息入库路径上同步执行且固定 60 秒超时，调大会阻塞入库并留下半截文件。
 - 视频消息通道只按扩展名判断，非 mp4/m4v/mov 的容器仍走文件通道；QQ 是否会拒收某个具体视频（编码/时长）不做预检，媒体发送失败时直接报错。

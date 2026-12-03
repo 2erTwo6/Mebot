@@ -110,6 +110,11 @@ agent:
   task_timeout: 0s     # 0 表示任务不设总时长上限
   ask_timeout: 30m
   max_output_bytes: 32768  # 只限制 bash 捕获输出；不截断 LLM 工具结果
+  # 每条 worker bash 命令都跑在独立的 systemd scope 里，并受这个内存上限约束。
+  # 超限只会杀掉这一条命令（worker 收到 SIGKILL 错误），不会在 mebot.service
+  # 的 cgroup 里触发 OOM、把整个 bot 重启掉。
+  # 0 = 自动（物理内存的 60%）；-1 = 不限制；正数按字节。
+  bash_memory_max: 0
   # send_file 交付的单文件上限。4 GiB 对齐 SnowLuma 的文件上传上限；
   # 超过会在复制进 outbox 之前就拒绝。
   max_file_bytes: 4294967296

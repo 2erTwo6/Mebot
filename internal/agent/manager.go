@@ -76,6 +76,11 @@ type Manager struct {
 	closed    bool
 	ready     func() bool
 
+	// bashScope confines each worker command to its own systemd scope, and
+	// bashMemMax is the memory cap applied to that scope (0 means uncapped).
+	bashScope  *bashScope
+	bashMemMax int64
+
 	abnormalMu sync.Mutex
 	schedMu    sync.Mutex
 	schedFail  map[string]*scheduleFailure
@@ -86,7 +91,7 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{
+	m := &Manager{
 		store:     st,
 		cfg:       cfg,
 		frontdesk: frontdesk,
@@ -98,6 +103,9 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 		asks:      make(map[string]*pendingAsk),
 		schedFail: make(map[string]*scheduleFailure),
 	}
+	m.bashMemMax = resolveBashMemoryMax(cfg.Agent.BashMemoryMax)
+	m.bashScope = newBashScopeFunc(m.log, m.bashMemMax)
+	return m
 }
 
 // SetWebSearch enables the optional web_search/web_extract tools for backend
