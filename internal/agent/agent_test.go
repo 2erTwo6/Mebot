@@ -232,6 +232,21 @@ func TestFrontdeskDispatchAndDelivery(t *testing.T) {
 	t.Fatalf("timeout: tasks=%#v", tasks)
 }
 
+// 任务通知只带报告正文，不再附带工作区文件清单。
+func TestTaskNoticeHasNoWorkspaceListing(t *testing.T) {
+	task := &model.Task{ID: "43997d6d-417c-4217-ade7-68c5165f47e4", Title: "下载并解包 OTA"}
+	text := taskNotice(task, model.TaskFinished, "已完成，报告见 /tmp/REPORT.md", "")
+	if !strings.Contains(text, "已完成，报告见 /tmp/REPORT.md") {
+		t.Fatalf("notice missing report: %q", text)
+	}
+	if strings.Contains(text, "\n- ") {
+		t.Fatalf("notice contains an artifact listing: %q", text)
+	}
+	if !strings.Contains(text, "send_file") {
+		t.Fatalf("notice lost delivery hint: %q", text)
+	}
+}
+
 func TestBusyDispatchFails(t *testing.T) {
 	block := make(chan struct{})
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,19 +333,16 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 		"无权质疑后台 worker",
 		"不要自行辟谣",
 		"派新的后台任务去查证",
-		"Mebot 扩展开发指南",
-		"mebot-extension-skills.md",
-		"先定位并读取当前部署",
-		"systemd unit",
-		"不要要求用户提供路径",
 		"收到「[异常任务]」通知",
 		"异常退出、当前状态不明",
+		"<NONE>",
+		"send_file 成功且已经携带了你要说的文字",
 	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("frontdesk system missing %q: %q", want, system)
 		}
 	}
-	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…", "不要试图读取 Mebot 的数据库", "/root/mebot/mebot-extension-skills.md"} {
+	for _, unwanted := range []string{"dispatch 的任务提示词建议包含", "验收标准：…", "步骤建议：…", "不要试图读取 Mebot 的数据库", "/root/mebot/skills/mebot-mods/SKILL.md"} {
 		if strings.Contains(system, unwanted) {
 			t.Fatalf("frontdesk system should not contain planning template %q: %q", unwanted, system)
 		}

@@ -182,18 +182,18 @@ web_search:
 	}
 }
 
-func TestAppendPromptDefaultAndOverride(t *testing.T) {
+func TestAppendPromptDefaultEmptyAndOverride(t *testing.T) {
 	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
 	t.Setenv("TEST_LLM_KEY", "key")
 	cfg, err := Parse([]byte(minimalYAML), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Agent.AppendPrompt != DefaultAppendPrompt {
-		t.Fatalf("append prompt = %q, want default", cfg.Agent.AppendPrompt)
+	if cfg.Agent.AppendPrompt != "" {
+		t.Fatalf("append prompt = %q, want empty by default", cfg.Agent.AppendPrompt)
 	}
-	if !strings.Contains(DefaultAppendPrompt, "%s") {
-		t.Fatal("default append prompt must document the placeholder syntax")
+	if !strings.Contains(WorkerPrompt, "%s") {
+		t.Fatal("fixed worker briefing must document the placeholder syntax")
 	}
 
 	overridden := strings.Replace(minimalYAML, "agent:\n  workspace: ./ws",

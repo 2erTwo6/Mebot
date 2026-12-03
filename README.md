@@ -11,7 +11,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 - 定时任务到点自动拉起后台 worker，支持一次 / 每天 / 每周 / 固定间隔，并支持“计划执行后 N 小时再汇报”的偏移规则。
 - 可选 Tavily 联网搜索：后台 worker 和群聊可调用 `web_search` / `web_extract`；前台不直接联网，只能派活。
 - 仅接收（incoming）Webhook：默认只监听本机 `127.0.0.1:6285`，鉴权后向指定会话注入 user 消息并拉起 LLM 回复。
-- 内置《Mebot 扩展开发指南》：首次启动自动写到配置文件旁的 `mebot-extension-skills.md`；用户要求开发扩展时，前台会派后台 worker 读取该文档并完成开发。
+- 内置技能（skills）：首次启动自动创建 `skills/` 并写入 `skills-help` 与 `mebot-mods`；worker 每个任务按需读取，用户也可以自己放技能进去。
 
 ---
 
@@ -45,7 +45,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
    - 用户消息统一带 `[时间: ... 北京时间]`。
    - 不在 system prompt 中使用 `time.Now()`，避免每轮破坏 prompt cache。
 
-7. **默认不做上下文压缩**
+7. **群聊只在超过 token 预算时做滚动概要压缩**
    - 前台是调度器，后台任务一次性结束；当前不引入摘要、向量记忆、自动裁剪等复杂机制。
    - 上下文过长属于长期运维问题，优先保持结构简单和可追溯。
 
@@ -146,9 +146,22 @@ curl -X POST http://127.0.0.1:6285/webhook \
 - 成功返回 `202 Accepted`；鉴权失败返回 `401`，会话不存在返回 `404`，私聊正在生成时返回 `409`。
 - 该功能只有 incoming，不会向请求方回调或推送 LLM 回复；回复仍按原会话发送到 QQ（并写入会话历史）。
 
-### 6. 扩展开发指南
+### 6. 技能（skills）
 
-Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文件所在目录（已存在则不覆盖）。如果用户要求开发扩展，前台 Agent 会在给后台 worker 的任务书中要求它先根据运行中的 Mebot 进程参数、systemd unit 或启动脚本定位实际配置目录，再读取其中的该文档；确认读取后按文档完成开发、常驻服务配置、验证和维护说明。这样不依赖部署时的固定绝对路径。
+Mebot 首次启动时会在配置文件所在目录创建 `skills/`，并写入两个内置技能：`skills-help`（教 worker 如何创建和管理技能）和 `mebot-mods`（Mebot 扩展开发指南）。已存在的文件不会被覆盖；删掉内置技能后，下次启动会重新生成。
+
+每个技能是 `skills/<name>/SKILL.md`，也可以是 `skills/<name>.md`。文件开头是 frontmatter：
+
+```markdown
+---
+name: my-skill
+description: 一句话说明什么时候该用这个技能。
+---
+
+正文：步骤、命令、注意事项。
+```
+
+后台 worker 每个任务开始时都会重新扫描这个目录，并在任务提示里注入 `<skills>` 列表（只有名字和描述）；真正需要时，worker 自己读取 `SKILL.md` 全文。新建的技能在下一个任务生效，不需要重启 Mebot。用户要求开发 Mebot 扩展时，worker 会在技能列表里看到 `mebot-mods` 并按需加载，前台不需要额外提醒。
 
 ---
 
@@ -158,6 +171,10 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 
 - 群里所有非命令消息都会入库，带 QQ 号、群昵称和内容；机器人自己的回复也在同一对话。
 - 默认触发：@ 机器人、回复机器人的消息、唤醒前缀、关键词。
+- 群聊自动跟复读：连续两条纯文字消息内容完全相同且来自两个不同用户时，机器人会在 1 秒后跟读一次；图片、合并转发、@、引用、表情等非纯文字消息会打断连续链；同一轮复读只跟一次，复读内容会作为 assistant 消息进入会话上下文。
+- 群聊和私聊模型都可以只输出 `<NONE>` 表示本轮不回复；Mebot 不会发送任何消息，但会把它作为 assistant 历史保存，下一轮模型仍能看到自己上一轮选择了空回。
+- 群聊输入 token 超过 `llm.group.context_budget`（默认 524288，即 512K）时，会将当前上下文最早的 1/4 消息交给群模型压缩成滚动概要；概要持久化，并在后续群聊 prompt 开头注入。预算为 0 时关闭。
+- 群聊命令 `/lssy` 切换临时失忆：进入时使用全新的内存上下文，期间消息和 bot 回复只在内存中参与当前失忆会话；再次 `/lssy` 丢弃失忆上下文并恢复原来的持久历史。每次重新进入都从空上下文开始。
 - 需要 @ 群友时，群模型按“@QQ号”输出；发送层会把它转换成真正的 OneBot at 段，QQ 号来自上下文中的发送者元数据。
 - 需要引用某条消息时，群模型在回复开头输出 `[引用:消息ID]`；发送层会转换成 OneBot reply 段并移除标记。消息 ID 来自上下文中的 `[消息ID:号码]` 元数据。
 - 群消息被撤回后不会删除历史；对应消息会在后续上下文里带上 `[已撤回]` 标记，撤回想通知本身不会唤醒 LLM。
@@ -201,7 +218,7 @@ Mebot 首次启动时会把内置的 `mebot-extension-skills.md` 写到配置文
 
    开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
-   新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（追加提示词，包在 `<system-reminder><user-global-instructions>` 里，内容由 `agent.append_prompt` 配置，默认说明工作目录、工具清单、报告要求和任务标题）。对已结束任务插话时，会以最新 worker transcript 为基础追加一条 `[前台插话]` user 消息，再启动新的 agent run。
+   新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（固定任务说明：工作目录、工具清单、报告要求、代理提示和任务标题，写在代码里不可配置；其后可选追加 `agent.append_prompt` 里的用户要求，包在 `<user-global-instructions>` 里，默认空；最后是框架生成的 `<skills>` 技能列表）。对已结束任务插话时，会以最新 worker transcript 为基础追加一条 `[前台插话]` user 消息，再启动新的 agent run。
 
 任务状态只有三种：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。LLM/API 错误、Mebot 被杀或进程异常退出导致的中断都会标记为 `abnormal`。
 
@@ -311,7 +328,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 - 每群一个串行 worker；触发合并，`/clear` 与生成按队列串行。
 - 每个私聊会话一个串行 worker：用户消息、命令、任务通知按序处理；后台任务最多 5 个并发。
 - SQLite 单写连接 + WAL + busy_timeout。
-- 群回复只有在发送成功后才入库，避免发送失败污染后续上下文。
+- 群回复只有在发送成功后才入库，避免发送失败污染后续上下文；`<NONE>` 不入聊天消息，但会作为空回记录进入 assistant 历史。群聊 web 工具调用链会随最终回复一起持久化并在后续请求中重放。
 - 重启时：图片任务恢复到待处理；未完成任务标记为 `finished` 并记录中断原因（不会续跑，也不会自动汇报）。
 
 ---
@@ -328,13 +345,13 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `persona` | 追加到群聊和私聊前台系统提示末尾的人设/口吻文本；留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
-| `llm.group` | 群聊模型 |
+| `llm.group` | 群聊模型；`context_budget` 为群聊输入 token 预算，默认 512K，0 表示关闭 |
 | `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要 |
 | `image.caption` | 群聊图片 VLM 转述；私聊固定关闭 |
 | `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
 | `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |
-| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、交付/接收文件大小上限与 worker 追加提示词 `append_prompt` |
+| `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、交付/接收文件大小上限与 worker 追加提示词 `append_prompt`（只放额外要求，默认空） |
 
 所有 `${VAR}` 必须存在；缺失会启动失败。API key、OneBot token 不会写入日志（debug 级别也不打印 prompt 内容）。
 

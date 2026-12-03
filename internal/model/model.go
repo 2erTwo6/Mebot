@@ -54,6 +54,15 @@ type Part struct {
 // when content cannot be read or represented.
 const UnavailablePlaceholder = "[内容不可用]"
 
+// NoneReply is the model output that suppresses an otherwise empty/no-op
+// reply. It is recognized by both group and private chat.
+const NoneReply = "<NONE>"
+
+// IsNoneReply reports whether text is the special no-reply marker.
+func IsNoneReply(text string) bool {
+	return strings.EqualFold(strings.TrimSpace(text), NoneReply)
+}
+
 const (
 	PartText    = "text"
 	PartImage   = "image"

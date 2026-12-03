@@ -450,13 +450,19 @@ func TestBuildGroupQuoteInstructionAndMessageIDs(t *testing.T) {
 	if !strings.Contains(system, "[引用:消息ID]") || !strings.Contains(system, "[消息ID:号码]") {
 		t.Fatalf("system missing quote instruction: %q", system)
 	}
+	if !strings.Contains(system, model.NoneReply) {
+		t.Fatalf("system missing none-reply instruction: %q", system)
+	}
 	userText, _ := out[1].Content.(string)
 	if !strings.Contains(userText, "[消息ID:12345]") {
 		t.Fatalf("user message missing message id: %q", userText)
 	}
 	assistantText, _ := out[2].Content.(string)
-	if !strings.Contains(assistantText, "[消息ID:67890]") {
-		t.Fatalf("assistant message missing message id: %q", assistantText)
+	if strings.Contains(assistantText, "[消息ID:67890]") {
+		t.Fatalf("assistant message must not expose message-id metadata: %q", assistantText)
+	}
+	if !strings.Contains(system, "禁止在回复里输出 [消息ID:...]") {
+		t.Fatalf("system missing metadata-output prohibition: %q", system)
 	}
 }
 
@@ -475,5 +481,39 @@ func TestBuildGroupMarksRecalledMessages(t *testing.T) {
 	userText, _ := out[1].Content.(string)
 	if !strings.HasPrefix(userText, "[已撤回] ") || !strings.Contains(userText, "被撤回的话") {
 		t.Fatalf("recalled message not marked: %q", userText)
+	}
+}
+
+func TestBuildGroupIncludesRollingSummary(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "新消息"}}}}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, Summary: "之前发生过的事情"})
+	if len(out) < 3 {
+		t.Fatalf("messages = %d", len(out))
+	}
+	summaryText, _ := out[1].Content.(string)
+	if !strings.Contains(summaryText, "[历史上下文概要]") || !strings.Contains(summaryText, "之前发生过的事情") {
+		t.Fatalf("summary message = %q", summaryText)
+	}
+}
+
+func TestBuildGroupReplaysToolTraceBeforeAssistantNone(t *testing.T) {
+	trace := `[{"role":"assistant","content":"我查一下","tool_calls":[{"id":"c1","type":"function","name":"web_search","arguments":"{\"query\":\"x\"}"}]},{"role":"tool","tool_call_id":"c1","content":"搜索结果"}]`
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a", Parts: []model.Part{{Type: model.PartText, Text: "查一下"}}},
+		{ID: 2, Role: "assistant", SenderName: "B", ContextTrace: trace, Parts: []model.Part{{Type: model.PartText, Text: model.NoneReply}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if len(out) != 5 {
+		t.Fatalf("messages = %d: %#v", len(out), out)
+	}
+	if out[2].Role != "assistant" || out[2].ToolCalls[0].Function.Name != "web_search" {
+		t.Fatalf("tool call placement = %#v", out[2])
+	}
+	if out[3].Role != "tool" || out[3].Content != "搜索结果" {
+		t.Fatalf("tool result placement = %#v", out[3])
+	}
+	if out[4].Role != "assistant" || out[4].Content != model.NoneReply {
+		t.Fatalf("none reply placement = %#v", out[4])
 	}
 }

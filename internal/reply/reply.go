@@ -4,6 +4,7 @@ package reply
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -39,11 +40,20 @@ type Engine struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+
+	amnesiaMu sync.Mutex
+	amnesia   map[string]*amnesiaState
 }
 
 type request struct {
 	trigger *model.Trigger
 	control func(context.Context) error
+}
+
+type amnesiaState struct {
+	active   bool
+	summary  string
+	messages []model.Message
 }
 
 const (
@@ -73,6 +83,7 @@ func New(st *store.Store, cfg *config.Config, client *llm.Client, api Sender, lo
 		api:     api,
 		log:     log.With("component", "reply"),
 		workers: make(map[string]*groupWorker),
+		amnesia: make(map[string]*amnesiaState),
 	}
 }
 
@@ -124,6 +135,123 @@ func (e *Engine) SubmitControl(sessionID string, groupID int64, groupName string
 	default:
 		e.log.Warn("group worker queue full; dropping control", "group_id", groupID)
 	}
+}
+
+// ToggleAmnesia switches one group into or out of temporary amnesia. Every
+// entry starts from a completely empty in-memory context. The normal persisted
+// history is not modified.
+func (e *Engine) ToggleAmnesia(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st != nil && st.active {
+		st.active = false
+		st.summary = ""
+		st.messages = nil
+		return false
+	}
+	e.amnesia[sessionID] = &amnesiaState{active: true}
+	return true
+}
+
+// AmnesiaActive reports whether the group is currently using its ephemeral
+// context.
+func (e *Engine) AmnesiaActive(sessionID string) bool {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	return st != nil && st.active
+}
+
+// AppendAmnesiaMessage adds one user message to the ephemeral group context.
+func (e *Engine) AppendAmnesiaMessage(sessionID string, msg model.Message) bool {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st == nil || !st.active {
+		return false
+	}
+	st.messages = append(st.messages, msg)
+	return true
+}
+
+// AppendAmnesiaAssistant adds the bot reply to the ephemeral context.
+func (e *Engine) AppendAmnesiaAssistant(sessionID, text string, platformMessageID *int64, contextTrace string) {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st == nil || !st.active || strings.TrimSpace(text) == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	st.messages = append(st.messages, model.Message{
+		SessionID:         sessionID,
+		Role:              "assistant",
+		SenderName:        e.cfg.BotName,
+		Parts:             []model.Part{{Type: model.PartText, Text: text}},
+		PlatformMessageID: platformMessageID,
+		EventTime:         now,
+		CreatedAt:         now,
+		ContextTrace:      contextTrace,
+	})
+}
+
+// AmnesiaHasAssistantMessage reports whether a quoted message belongs to the
+// current ephemeral assistant history.
+func (e *Engine) AmnesiaHasAssistantMessage(sessionID string, platformMessageID int64) bool {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st == nil || !st.active || platformMessageID == 0 {
+		return false
+	}
+	for _, m := range st.messages {
+		if m.Role == "assistant" && m.PlatformMessageID != nil && *m.PlatformMessageID == platformMessageID {
+			return true
+		}
+	}
+	return false
+}
+
+// AmnesiaSnapshot returns the ephemeral messages and summary for one group.
+func (e *Engine) AmnesiaSnapshot(sessionID string) ([]model.Message, string, bool) {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st == nil || !st.active {
+		return nil, "", false
+	}
+	return append([]model.Message(nil), st.messages...), st.summary, true
+}
+
+// ClearAmnesiaMessages clears only the ephemeral context.
+func (e *Engine) ClearAmnesiaMessages(sessionID string) {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st != nil && st.active {
+		st.summary = ""
+		st.messages = nil
+	}
+}
+
+// ApplyAmnesiaCompression replaces the first consumed ephemeral messages with
+// the new rolling summary.
+func (e *Engine) ApplyAmnesiaCompression(sessionID, summary string, consumed int) {
+	e.amnesiaMu.Lock()
+	defer e.amnesiaMu.Unlock()
+	st := e.amnesia[sessionID]
+	if st == nil || !st.active || consumed <= 0 {
+		return
+	}
+	if consumed > len(st.messages) {
+		consumed = len(st.messages)
+	}
+	st.messages = append([]model.Message(nil), st.messages[consumed:]...)
+	st.summary = summary
 }
 
 func (e *Engine) worker(sessionID string, groupID int64, groupName string) *groupWorker {
@@ -242,20 +370,18 @@ func (w *groupWorker) reply(t *model.Trigger) {
 			}
 		}
 	}
-	w.waitForTriggerImages(w.engine.ctx, t)
+	if !w.engine.AmnesiaActive(w.sessionID) {
+		w.waitForTriggerImages(w.engine.ctx, t)
+	}
 	w.mu.Lock()
 	groupName := w.groupName
 	w.mu.Unlock()
-	maxID, err := w.engine.store.MaxMessageID(w.engine.ctx, w.sessionID)
-	if err != nil || maxID == 0 {
-		if err != nil {
-			w.engine.log.Error("snapshot max message id", "err", err)
-		}
+	messages, summary, amnesia, err := w.loadGroupContext()
+	if err != nil {
+		w.engine.log.Error("load group context", "group_id", w.groupID, "err", err)
 		return
 	}
-	messages, err := w.engine.store.ListMessagesUpTo(w.engine.ctx, w.sessionID, maxID, 0)
-	if err != nil {
-		w.engine.log.Error("load snapshot", "err", err)
+	if len(messages) == 0 {
 		return
 	}
 	images, quotes, err := w.snapshotAssets(messages)
@@ -270,6 +396,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		GroupID:   w.groupID,
 		SelfID:    t.SelfID,
 		Now:       time.Now(),
+		Summary:   summary,
 		Trigger:   *t,
 		Images:    images,
 		Quotes:    quotes,
@@ -285,7 +412,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		genCtx, cancel = context.WithTimeout(genCtx, groupToolTimeout)
 		defer cancel()
 	}
-	text, err := w.completeGroup(genCtx, promptMessages, tools)
+	text, promptTokens, toolTrace, err := w.completeGroup(genCtx, promptMessages, tools)
 	if err != nil {
 		w.engine.log.Error("group llm failed", "group_id", w.groupID, "reason", t.Reason, "err", err)
 		if t.Reason == model.TriggerMention || t.Reason == model.TriggerReplyToBot || t.Reason == model.TriggerWakePrefix {
@@ -294,16 +421,138 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		return
 	}
 	text = strings.TrimSpace(text)
-	text = strings.TrimSpace(strings.ReplaceAll(text, "<silent/>", ""))
-	if text == "" {
+	if text == "" || model.IsNoneReply(text) {
 		return
 	}
-	if !w.send(text, t) {
+	if w.send(text, t, amnesia, marshalGroupTrace(toolTrace)) {
+		w.mu.Lock()
+		w.lastReply = time.Now()
+		w.mu.Unlock()
+	}
+	w.maybeCompressContext(w.engine.ctx, messages, summary, images, amnesia, promptTokens)
+}
+
+// loadGroupContext loads either the persisted group history after the rolling
+// summary boundary or the current ephemeral amnesia context.
+func (w *groupWorker) loadGroupContext() ([]model.Message, string, bool, error) {
+	if messages, summary, active := w.engine.AmnesiaSnapshot(w.sessionID); active {
+		return messages, summary, true, nil
+	}
+	maxID, err := w.engine.store.MaxMessageID(w.engine.ctx, w.sessionID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if maxID == 0 {
+		return nil, "", false, nil
+	}
+	summary, coveredUntil, err := w.engine.store.GetGroupContextSummary(w.engine.ctx, w.sessionID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	messages, err := w.engine.store.ListMessagesAfterUpTo(w.engine.ctx, w.sessionID, coveredUntil, maxID, 0)
+	return messages, summary, false, err
+}
+
+// maybeCompressContext implements the group-only token budget gate. The input
+// token count comes directly from the provider response, never from local
+// estimation.
+func (w *groupWorker) maybeCompressContext(ctx context.Context, messages []model.Message, summary string, images map[string]model.ImageAsset, amnesia bool, promptTokens int) {
+	budget := w.engine.cfg.LLM.Group.ContextBudget
+	if budget <= 0 || promptTokens <= budget || len(messages) == 0 {
 		return
 	}
-	w.mu.Lock()
-	w.lastReply = time.Now()
-	w.mu.Unlock()
+	count := len(messages) / 4
+	if count < 1 {
+		count = 1
+	}
+	chunk := messages[:count]
+	newSummary, err := w.summarizeContext(ctx, summary, chunk, images)
+	if err != nil {
+		w.engine.log.Error("compress group context", "group_id", w.groupID, "err", err)
+		return
+	}
+	if amnesia {
+		w.engine.ApplyAmnesiaCompression(w.sessionID, newSummary, count)
+		return
+	}
+	lastID := chunk[len(chunk)-1].ID
+	if err := w.engine.store.SetGroupContextSummary(ctx, w.sessionID, newSummary, lastID); err != nil {
+		w.engine.log.Error("store group context summary", "group_id", w.groupID, "err", err)
+	}
+}
+
+func summaryMessageText(m model.Message, images map[string]model.ImageAsset) string {
+	var b strings.Builder
+	for _, p := range m.Parts {
+		switch p.Type {
+		case model.PartText:
+			b.WriteString(p.Text)
+		case model.PartAt:
+			if p.Name != "" {
+				b.WriteString("@" + p.Name)
+			} else {
+				fmt.Fprintf(&b, "@%d", p.QQ)
+			}
+		case model.PartReply:
+			b.WriteString("[引用]")
+		case model.PartFile:
+			if p.FilePath != "" {
+				fmt.Fprintf(&b, "[文件: %s %s]", p.FileName, p.FilePath)
+			} else if p.FileName != "" {
+				fmt.Fprintf(&b, "[文件: %s]", p.FileName)
+			} else {
+				b.WriteString("[文件]")
+			}
+		case model.PartImage:
+			b.WriteString(prompt.GroupImageText(p.ImageID, images))
+		default:
+			b.WriteString(p.Text)
+		}
+	}
+	if trace := summaryTraceText(m.ContextTrace); trace != "" {
+		b.WriteString("\n[工具过程] " + trace)
+	}
+	return b.String()
+}
+
+func (w *groupWorker) summarizeContext(ctx context.Context, existing string, messages []model.Message, images map[string]model.ImageAsset) (string, error) {
+	var history strings.Builder
+	for _, m := range messages {
+		who := m.SenderName
+		if m.Role == "assistant" {
+			who = "Mebot"
+		} else if who == "" {
+			who = "群友"
+		}
+		text := strings.TrimSpace(summaryMessageText(m, images))
+		if text == "" {
+			text = model.UnavailablePlaceholder
+		}
+		fmt.Fprintf(&history, "%s：%s\n", who, text)
+	}
+	prompt := strings.Builder{}
+	prompt.WriteString("请把下面的群聊记录压缩成简洁、客观的中文概要。保留参与者、关键事实、决定、偏好、未完成事项和后续需要知道的上下文；不要编造，不要输出分析过程。\n")
+	if strings.TrimSpace(existing) != "" {
+		prompt.WriteString("\n已有概要：\n")
+		prompt.WriteString(existing)
+	}
+	prompt.WriteString("\n\n新增聊天记录：\n")
+	prompt.WriteString(history.String())
+	prompt.WriteString("\n请输出合并后的新概要。")
+	cctx, cancel := context.WithTimeout(ctx, groupToolTimeout)
+	defer cancel()
+	resp, err := w.engine.llm.Complete(cctx, llm.Request{Messages: []llm.Message{
+		llm.SystemText("你是一个群聊上下文压缩器，只输出概要正文。"),
+		llm.UserText(prompt.String()),
+	}})
+	if err != nil {
+		return "", err
+	}
+	summary := strings.TrimSpace(resp.Content)
+	if summary == "" {
+		return "", fmt.Errorf("summarizer returned empty content")
+	}
+	return summary, nil
 }
 
 // waitForTriggerImages holds this group's LLM turn until every image attached
@@ -386,9 +635,25 @@ func (w *groupWorker) groupImageReady(ctx context.Context, id string) bool {
 	return a.Status == model.ImageDone || a.Status == model.ImageFailed
 }
 
-func (w *groupWorker) send(text string, t *model.Trigger) bool {
+func (w *groupWorker) groupMessageExists(platformMessageID int64) bool {
+	if platformMessageID == 0 {
+		return false
+	}
+	msg, err := w.engine.store.GetMessageByPlatformID(w.engine.ctx, w.sessionID, platformMessageID)
+	return err == nil && msg != nil
+}
+
+func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextTrace string) bool {
+	if model.IsNoneReply(text) {
+		w.persistGroupAssistant(text, t, amnesia, contextTrace, nil)
+		return true
+	}
 	display := format.StripMarkdown(text)
 	display, explicitQuoteID := parseQuotePrefix(display)
+	display, metadataID := parseMetadataPrefix(display)
+	if metadataID != 0 && explicitQuoteID == 0 && w.groupMessageExists(metadataID) {
+		explicitQuoteID = metadataID
+	}
 	if strings.TrimSpace(display) == "" {
 		return true
 	}
@@ -442,21 +707,30 @@ func (w *groupWorker) send(text string, t *model.Trigger) bool {
 	}
 	// Store the original Markdown so the model's own history keeps the rich
 	// form, while QQ only ever sees the cleaned text.
+	w.persistGroupAssistant(text, t, amnesia, contextTrace, firstPlatformID)
+	return true
+}
+
+func (w *groupWorker) persistGroupAssistant(text string, t *model.Trigger, amnesia bool, contextTrace string, platformMessageID *int64) {
+	if amnesia {
+		w.engine.AppendAmnesiaAssistant(w.sessionID, text, platformMessageID, contextTrace)
+		return
+	}
 	now := time.Now().UnixMilli()
 	msg := &model.Message{
 		SessionID:         w.sessionID,
 		Role:              "assistant",
 		SenderName:        w.engine.cfg.BotName,
 		Parts:             []model.Part{{Type: model.PartText, Text: text}},
-		PlatformMessageID: firstPlatformID,
+		PlatformMessageID: platformMessageID,
 		EventTime:         now,
 		CreatedAt:         now,
+		ContextTrace:      contextTrace,
 	}
 	if _, _, err := w.engine.store.InsertMessageWithImages(w.engine.ctx, msg, nil); err != nil {
 		w.engine.log.Error("store group reply", "err", err)
 	}
 	_ = w.engine.store.TouchSessionBotReply(w.engine.ctx, w.sessionID, time.Now().UnixMilli())
-	return true
 }
 
 func (w *groupWorker) snapshotAssets(messages []model.Message) (map[string]model.ImageAsset, map[int64]model.Message, error) {

@@ -211,16 +211,75 @@ func (s *Store) TouchSessionBotReply(ctx context.Context, sessionID string, at i
 // Session history
 // ---------------------------------------------------------------------------
 
-// ClearSessionUpTo deletes messages with id <= maxID. This is used by /clear
-// after capturing a boundary, so messages sent after the command are not
-// accidentally removed while the command waits behind a generation.
+// ClearSessionUpTo deletes messages with id <= maxID and drops the rolling
+// context summary. This is used by /clear after capturing a boundary, so
+// messages sent after the command are not accidentally removed while the
+// command waits behind a generation.
 func (s *Store) ClearSessionUpTo(ctx context.Context, sessionID string, maxID int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND id <= ?`, sessionID, maxID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM group_context_summaries WHERE session_id = ?`, sessionID); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND id <= ?`, sessionID, maxID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return n, nil
+}
+
+// GetGroupContextSummary returns the rolling summary and the newest message id
+// already covered by it.
+func (s *Store) GetGroupContextSummary(ctx context.Context, sessionID string) (summary string, coveredUntil int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT summary, covered_until_id FROM group_context_summaries WHERE session_id = ?`, sessionID).Scan(&summary, &coveredUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	return summary, coveredUntil, err
+}
+
+// SetGroupContextSummary stores the rolling summary and the message boundary it
+// covers.
+func (s *Store) SetGroupContextSummary(ctx context.Context, sessionID, summary string, coveredUntil int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO group_context_summaries(session_id, summary, covered_until_id, updated_at)
+		VALUES(?,?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET summary = excluded.summary,
+			covered_until_id = excluded.covered_until_id, updated_at = excluded.updated_at`,
+		sessionID, summary, coveredUntil, NowMS())
+	return err
+}
+
+// ListMessagesAfterUpTo returns messages with afterID < id <= maxID, oldest
+// first. A non-positive limit means no cap.
+func (s *Store) ListMessagesAfterUpTo(ctx context.Context, sessionID string, afterID, maxID int64, limit int) ([]model.Message, error) {
+	query := `SELECT ` + messageColumns + ` FROM messages
+		WHERE session_id = ? AND id > ? AND id <= ? ORDER BY id`
+	args := []any{sessionID, afterID, maxID}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	return out, rows.Err()
 }
 
 // MaxMessageID returns the newest message id of a session (0 when empty).

@@ -56,3 +56,14 @@ func TestParseQuotePrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMetadataPrefix(t *testing.T) {
+	gotText, gotID := parseMetadataPrefix("  [消息ID:1512018442]\n正文")
+	if gotText != "正文" || gotID != 1512018442 {
+		t.Fatalf("parseMetadataPrefix = (%q, %d)", gotText, gotID)
+	}
+	gotText, gotID = parseMetadataPrefix("正文 [消息ID:1]")
+	if gotText != "正文 [消息ID:1]" || gotID != 0 {
+		t.Fatalf("mid-text metadata should stay: (%q, %d)", gotText, gotID)
+	}
+}

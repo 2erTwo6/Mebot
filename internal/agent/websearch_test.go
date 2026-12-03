@@ -20,7 +20,7 @@ func TestWorkerWebToolsOnlyWhenConfigured(t *testing.T) {
 	if names := workerToolNames(tools); names["web_search"] {
 		t.Fatal("web_search should be absent before configuration")
 	}
-	if strings.Contains(m.appendPrompt(t.TempDir(), "t"), "web_search") {
+	if strings.Contains(m.workerBriefing(t.TempDir(), "t"), "web_search") {
 		t.Fatal("worker system should not mention web_search before configuration")
 	}
 
@@ -39,7 +39,7 @@ func TestWorkerWebToolsOnlyWhenConfigured(t *testing.T) {
 	if !names["web_search"] || !names["web_extract"] {
 		t.Fatalf("worker tools = %#v", names)
 	}
-	if !strings.Contains(m.appendPrompt(t.TempDir(), "t"), "web_search") {
+	if !strings.Contains(m.workerBriefing(t.TempDir(), "t"), "web_search") {
 		t.Fatal("worker system should mention web_search")
 	}
 	out, _, err := m.execWorkerTool(context.Background(), &taskRun{task: &model.Task{ID: "t"}},

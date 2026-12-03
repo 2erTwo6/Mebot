@@ -125,6 +125,7 @@ type Endpoint struct {
 	APIKey         string            `yaml:"api_key"`
 	Model          string            `yaml:"model"`
 	SupportsVision bool              `yaml:"supports_vision"`
+	ContextBudget  int               `yaml:"context_budget"`
 	Timeout        Duration          `yaml:"timeout"`
 	ExtraHeaders   map[string]string `yaml:"extra_headers"`
 }
@@ -154,18 +155,18 @@ type DedupConfig struct {
 	Candidates    int      `yaml:"candidates"`
 }
 
-// DefaultAppendPrompt is the built-in worker append prompt. It is injected as
-// the task's second user message, wrapped in <user-global-instructions>. The
-// %s placeholders are filled, in order, with the task workspace, the tool list
-// and the task title.
-const DefaultAppendPrompt = `你是 Mebot 的执行 agent，在一个独立的工作目录里完成用户交给前台的任务。你不直接和用户聊天。
+// WorkerPrompt is the fixed worker briefing. It opens the task's second user
+// message and is not user-configurable. The %s placeholders are filled, in
+// order, with the task workspace, the tool list and the task title.
+const WorkerPrompt = `你是 Mebot 的执行 agent，在一个独立的工作目录里完成用户交给前台的任务。你不直接和用户聊天。
 工作目录：%s
 可用工具：
 %s
 规则：
 - 修改文件时优先在任务工作目录内进行；需要读取工作目录外的文件可以直接读。
 - 需要用户拿主意时用 ask，不要猜测；不要为了确认而频繁提问。
-- 完成后用中文报告：做了什么、关键结果、失败或未完成的部分、产物绝对路径列表。
+- 完成后用中文报告：做了什么、关键结果、失败或未完成的部分，以及最终产物。
+- 最终产物只写用户真正可能要用到的文件或目录的绝对路径，一般 1~5 个就够了；不要把整个工作目录、缓存、.git、下载中间文件或解包出来的成千上万个文件列进报告，这类内容会直接把前台的上下文撑爆。没有可交付产物就写“无”。
 - 需要从国际互联网拉取资源时，可尝试在本机的7890/7897端口上查找可用的代理或走镜像源。
 任务标题：%s`
 
@@ -184,9 +185,9 @@ type AgentConfig struct {
 	Workspace   string `yaml:"workspace"`
 	Outbox      string `yaml:"outbox"`
 	OutboxMount string `yaml:"outbox_mount"`
-	// AppendPrompt is appended to every worker task as a second user message
-	// inside a <system-reminder><user-global-instructions> envelope. Empty
-	// means DefaultAppendPrompt.
+	// AppendPrompt is extra user guidance for worker tasks. It is injected
+	// verbatim after the fixed briefing, inside <user-global-instructions>;
+	// empty adds nothing.
 	AppendPrompt string `yaml:"append_prompt"`
 	// MaxParallelTasks is also the number of worker slots; dispatch fails
 	// while all of them are busy.
@@ -354,7 +355,7 @@ func defaults() *Config {
 			},
 		},
 		LLM: LLMConfig{
-			Group: Endpoint{Timeout: Duration(120 * time.Second)},
+			Group: Endpoint{ContextBudget: 512 << 10, Timeout: Duration(120 * time.Second)},
 			VLM:   Endpoint{Timeout: Duration(180 * time.Second)},
 			Private: PrivateLLM{
 				Orchestrator: Endpoint{Timeout: Duration(300 * time.Second)},
@@ -394,7 +395,6 @@ func defaults() *Config {
 		},
 		Agent: AgentConfig{
 			Workspace:        "./data/workspace",
-			AppendPrompt:     DefaultAppendPrompt,
 			Outbox:           "./data/outbox",
 			OutboxMount:      "/outbox",
 			MaxParallelTasks: 5,
@@ -431,6 +431,9 @@ func (c *Config) Validate() error {
 	}
 	if c.LLM.Group.BaseURL == "" || c.LLM.Group.Model == "" {
 		return fmt.Errorf("llm.group.base_url and llm.group.model are required")
+	}
+	if c.LLM.Group.ContextBudget < 0 {
+		return fmt.Errorf("llm.group.context_budget must not be negative")
 	}
 	if c.LLM.Private.Orchestrator.BaseURL == "" || c.LLM.Private.Orchestrator.Model == "" {
 		return fmt.Errorf("llm.private.orchestrator (base_url/model) is required")

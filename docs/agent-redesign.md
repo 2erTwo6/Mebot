@@ -63,8 +63,9 @@ dispatch ──▶ running ──┬── worker 正常结束 ─────�
 
 私聊还会把每一轮前台回复的思维内容写进 `messages.reasoning`，之后每一轮请求都把历史里 assistant 的 `reasoning_content` 一起带上（群聊不存也不回传）。历史不做 token 裁剪，也不会按 100 条截断；上下文有多长就发多长。
 
-worker 追加提示词要求最终报告给出产物绝对路径；运行结束后 `collectArtifacts` 再把工作区文件列表
-补进通知里。
+worker 追加提示词要求最终报告给出最终产物的绝对路径（一般 1~5 个文件或目录）。通知里不再附带
+工作区文件清单：早期实现会在任务结束时用 `collectArtifacts` 扫描整个工作目录，一次 OTA 解包
+任务据此生成了 33 MB 的“产物”清单，写进前台历史后每一轮 prompt 都超出上下文上限，前台永久哑掉。
 
 ## 四条流程
 
@@ -132,7 +133,7 @@ worker 追加提示词要求最终报告给出产物绝对路径；运行结束�
 ## 提示词
 
 - 前台：岗位说明 + 派活提示词模板（软约束）+ 运行中任务/待回答询问摘要 + 当前时间。前台无权质疑 worker 返回的信息真假，也不自行辟谣；需要核实时派新任务查证。
-- 后台：系统提示固定为 `You are a helpful software engineer assistant.`；追加提示词作为第二条 user 消息注入，默认包含工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、报告要求、代理提示和任务标题，可用 `agent.append_prompt` 覆盖（`%s` 依次是工作目录、工具清单、任务标题）。
+- 后台：系统提示固定为 `You are a helpful software engineer assistant.`；第二条 user 消息先注入写死在代码里的任务说明（工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、报告要求、代理提示和任务标题，`%s` 依次填充），随后可选注入 `agent.append_prompt`（用户额外要求，原样、默认空，包在 `<user-global-instructions>` 里），最后是框架生成的 `<skills>` 列表（名字 + 描述）。任务说明和技能列表都不受配置影响；worker 需要时自行读取对应的 `SKILL.md`。
 - 群聊：开启联网时在系统提示末尾追加联网工具说明；群聊最多 4 轮工具调用，之后强制直接回答，工具轨迹不入库。
 - 通知：`[任务已结束]`、`[任务询问]`、`[异常任务]` 三种，作为 user 消息追加在历史之后。
 

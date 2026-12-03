@@ -63,6 +63,7 @@ type Manager struct {
 	frontdesk *llm.Client
 	worker    *llm.Client
 	search    *websearch.Client
+	skillsDir string
 	api       Sender
 	log       *slog.Logger
 	ctx       context.Context
@@ -103,6 +104,13 @@ func New(st *store.Store, cfg *config.Config, frontdesk, worker *llm.Client, api
 // workers. The frontdesk never receives them.
 func (m *Manager) SetWebSearch(client *websearch.Client) {
 	m.search = client
+}
+
+// SetSkillsDir points the manager at the on-disk skill library. The directory
+// is rescanned before every task, so skills created during one task are visible
+// to the next one without a restart.
+func (m *Manager) SetSkillsDir(dir string) {
+	m.skillsDir = dir
 }
 
 // Start prepares the manager context and starts the scheduled-task loop.
@@ -231,7 +239,7 @@ func (m *Manager) execute(tr *taskRun, bootstrap []llm.Message) {
 	defer tr.stopInterject()
 	if err := os.MkdirAll(tr.workspace, 0o755); err != nil {
 		m.log.Error("create task workspace", "task", tr.task.ID, "err", err)
-		m.closeTask(tr, model.TaskAbnormal, "", "创建工作目录失败: "+err.Error(), nil)
+		m.closeTask(tr, model.TaskAbnormal, "", "创建工作目录失败: "+err.Error())
 		return
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
@@ -245,7 +253,7 @@ func (m *Manager) execute(tr *taskRun, bootstrap []llm.Message) {
 	runID := uuid.NewString()
 	if err := m.store.CreateAgentRun(ctx, runID, tr.sessionID, tr.task.ID, "worker", m.worker.Model(), store.NowMS()); err != nil {
 		m.log.Error("create worker run", "task", tr.task.ID, "err", err)
-		m.closeTask(tr, model.TaskAbnormal, "", "创建任务执行记录失败: "+err.Error(), nil)
+		m.closeTask(tr, model.TaskAbnormal, "", "创建任务执行记录失败: "+err.Error())
 		return
 	}
 	tr.runID = runID
@@ -267,16 +275,15 @@ func (m *Manager) execute(tr *taskRun, bootstrap []llm.Message) {
 		}
 	}
 
-	artifacts := collectArtifacts(tr.workspace)
-	m.closeTaskWithRun(tr, runID, status, text, errText, artifacts, usage, messages)
+	m.closeTaskWithRun(tr, runID, status, text, errText, usage, messages)
 }
 
 // closeTask finalizes a task that never reached the worker loop.
-func (m *Manager) closeTask(tr *taskRun, status, text, errText string, artifacts []string) {
-	m.closeTaskWithRun(tr, "", status, text, errText, artifacts, llm.Usage{}, nil)
+func (m *Manager) closeTask(tr *taskRun, status, text, errText string) {
+	m.closeTaskWithRun(tr, "", status, text, errText, llm.Usage{}, nil)
 }
 
-func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText string, artifacts []string, usage llm.Usage, transcript []llm.Message) {
+func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText string, usage llm.Usage, transcript []llm.Message) {
 	ctx := context.Background()
 	if strings.TrimSpace(text) == "" && status == model.TaskFinished && errText == "" {
 		text = "任务结束，但没有返回报告。"
@@ -287,19 +294,21 @@ func (m *Manager) closeTaskWithRun(tr *taskRun, runID, status, text, errText str
 			m.log.Error("finish worker run", "task", tr.task.ID, "err", err)
 		}
 	}
-	if err := m.store.FinishTask(ctx, tr.task.ID, status, text, errText, artifacts); err != nil {
+	// 产物清单由 worker 在最终报告里给出，不再扫描工作目录：一次 OTA
+	// 解包任务的工作区有几十万个文件，把它当成“产物”会生成几十 MB 的
+	// 系统通知，写进前台历史后每一轮 prompt 都会超限。
+	if err := m.store.FinishTask(ctx, tr.task.ID, status, text, errText, nil); err != nil {
 		m.log.Error("finish task", "task", tr.task.ID, "err", err)
 	}
 	tr.task.Status = status
 	tr.task.Result = text
 	tr.task.Error = errText
-	tr.task.Artifacts = artifacts
 	tr.task.FinishedAt = store.NowMS()
 	if status == model.TaskAbnormal {
 		m.handleAbnormalTask(ctx, tr.task)
 		return
 	}
-	m.deliverTaskNotice(tr, taskNotice(tr.task, status, text, errText, artifacts))
+	m.deliverTaskNotice(tr, taskNotice(tr.task, status, text, errText))
 }
 
 // deliverTaskNotice hands a finished task to the frontdesk. Scheduled tasks
@@ -735,13 +744,15 @@ func (m *Manager) sendReply(ctx context.Context, sessionID string, peerID int64,
 	if text == "" || peerID == 0 {
 		return
 	}
-	display := format.StripMarkdown(text)
-	if strings.TrimSpace(display) == "" {
-		display = text
-	}
-	if err := m.sendPrivateText(ctx, peerID, display); err != nil {
-		m.log.Error("send private reply", "user_id", peerID, "err", err)
-		return
+	if !model.IsNoneReply(text) {
+		display := format.StripMarkdown(text)
+		if strings.TrimSpace(display) == "" {
+			display = text
+		}
+		if err := m.sendPrivateText(ctx, peerID, display); err != nil {
+			m.log.Error("send private reply", "user_id", peerID, "err", err)
+			return
+		}
 	}
 	msg := &model.Message{
 		SessionID:  sessionID,
@@ -1120,7 +1131,7 @@ func (pa *pendingAsk) deliver(answer string) {
 	}
 }
 
-func taskNotice(t *model.Task, status, text, errText string, artifacts []string) string {
+func taskNotice(t *model.Task, status, text, errText string) string {
 	var b strings.Builder
 	if t.ScheduleID != "" {
 		fmt.Fprintf(&b, "[定时任务] #%s《%s》\n", shortID(t.ID), t.Title)
@@ -1140,9 +1151,6 @@ func taskNotice(t *model.Task, status, text, errText string, artifacts []string)
 	}
 	if errText != "" {
 		b.WriteString("错误：" + errText + "\n")
-	}
-	if len(artifacts) > 0 {
-		b.WriteString("产物：\n- " + strings.Join(artifacts, "\n- ") + "\n")
 	}
 	b.WriteString("你可以直接回复用户，或用 send_file 交付产物。")
 	return b.String()

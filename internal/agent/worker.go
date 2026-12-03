@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/2erTwo6/mebot/internal/config"
 	"github.com/2erTwo6/mebot/internal/llm"
+	"github.com/2erTwo6/mebot/internal/skills"
 	"github.com/2erTwo6/mebot/internal/websearch"
 )
 
@@ -26,30 +26,45 @@ import (
 const workerSystemPrompt = "You are a helpful software engineer assistant."
 
 // workerMessages builds the initial context of one task. The frontdesk task
-// instructions are the first user message; the append prompt follows as a
-// second, user-global-instructions reminder.
+// instructions are the first user message; the fixed briefing follows as a
+// second reminder, with the user's optional additions and the skill list.
 func (m *Manager) workerMessages(workspace, title, instructions string) []llm.Message {
 	return []llm.Message{
 		llm.SystemText(workerSystemPrompt),
 		llm.UserText(instructions),
-		llm.UserText(globalInstructions(m.appendPrompt(workspace, title))),
+		llm.UserText(workerReminder(m.workerBriefing(workspace, title), m.userInstructions(), m.skillsBlock())),
 	}
 }
 
-// appendPrompt renders agent.append_prompt, falling back to the built-in
-// default when it is unset.
-func (m *Manager) appendPrompt(workspace, title string) string {
-	tmpl := ""
-	if m.cfg != nil {
-		tmpl = strings.TrimSpace(m.cfg.Agent.AppendPrompt)
+// skillsBlock lists the skills available to this task. Discovery happens per
+// task because a worker may create skills while a task runs.
+func (m *Manager) skillsBlock() string {
+	if m.skillsDir == "" {
+		return ""
 	}
-	if tmpl == "" {
-		tmpl = config.DefaultAppendPrompt
+	list, err := skills.Discover(m.skillsDir)
+	if err != nil {
+		m.log.Warn("read skills directory", "dir", m.skillsDir, "err", err)
+		return ""
 	}
-	return fillPrompt(tmpl, workspace, m.workerToolsText(), title)
+	return skills.Block(m.skillsDir, list)
 }
 
-// workerToolsText is the tool summary injected into the default append prompt.
+// workerBriefing renders the fixed briefing. Only its placeholders vary; the
+// text itself is code, not configuration.
+func (m *Manager) workerBriefing(workspace, title string) string {
+	return fillPrompt(config.WorkerPrompt, workspace, m.workerToolsText(), title)
+}
+
+// userInstructions is the user's optional extra guidance, injected verbatim.
+func (m *Manager) userInstructions() string {
+	if m.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.cfg.Agent.AppendPrompt)
+}
+
+// workerToolsText is the tool summary injected into the fixed worker briefing.
 func (m *Manager) workerToolsText() string {
 	tools := `- bash：一次性执行 bash 命令。必须传 timeout_seconds，上限 600 秒。每次调用都是新进程，cd、export 不会保留。
 - read_image：读取一张本地图片作为你的视觉输入。path 可以是绝对路径。
@@ -61,10 +76,25 @@ func (m *Manager) workerToolsText() string {
 	return tools
 }
 
-// globalInstructions wraps an append prompt in the system-reminder envelope
-// that marks it as user-supplied global instructions.
-func globalInstructions(prompt string) string {
-	return "<system-reminder>\n<user-global-instructions>\n" + strings.TrimSpace(prompt) + "\n</user-global-instructions>\n</system-reminder>"
+// workerReminder renders the task's second user message: the fixed briefing,
+// then the user's optional additions, then the framework-owned skill list.
+// Empty sections are omitted rather than emitted as empty envelopes.
+func workerReminder(briefing, extra, skillsBlock string) string {
+	var b strings.Builder
+	b.WriteString("<system-reminder>\n")
+	b.WriteString(strings.TrimSpace(briefing))
+	b.WriteString("\n")
+	if extra = strings.TrimSpace(extra); extra != "" {
+		b.WriteString("<user-global-instructions>\n")
+		b.WriteString(extra)
+		b.WriteString("\n</user-global-instructions>\n")
+	}
+	if block := strings.TrimSpace(skillsBlock); block != "" {
+		b.WriteString(block)
+		b.WriteString("\n")
+	}
+	b.WriteString("</system-reminder>")
+	return b.String()
 }
 
 // fillPrompt replaces the first len(args) "%s" placeholders with args in order.
@@ -455,29 +485,6 @@ func (b *cappedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
-}
-
-// collectArtifacts lists regular files under the workspace for reporting.
-func collectArtifacts(root string) []string {
-	var out []string
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == ".tmp" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr != nil {
-			return nil
-		}
-		out = append(out, rel)
-		return nil
-	})
-	return out
 }
 
 type toolHandler func(context.Context, json.RawMessage) (string, error)

@@ -458,7 +458,7 @@ func TestLongGroupReplyUsesMergedForward(t *testing.T) {
 	}
 	w := &groupWorker{engine: engine, sessionID: s.ID, groupID: 1, groupName: "g"}
 	text := strings.Repeat("长", onebot.ForwardTextThreshold+1)
-	if !w.send(text, &model.Trigger{TriggerMessageID: 100, SenderID: 42}) {
+	if !w.send(text, &model.Trigger{TriggerMessageID: 100, SenderID: 42}, false, "") {
 		t.Fatal("send failed")
 	}
 	select {
@@ -477,5 +477,118 @@ func TestLongGroupReplyUsesMergedForward(t *testing.T) {
 	sender.mu.Unlock()
 	if normalSends != 0 {
 		t.Fatalf("long reply used %d normal sends", normalSends)
+	}
+}
+
+func TestGroupReplyStripsUnknownMessageIDMetadata(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := &config.Config{
+		BotName: "Mebot",
+		Groups:  config.GroupsConfig{Reply: config.ReplyConfig{Quote: true, Cooldown: 0}},
+	}
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 2)}
+	engine := New(st, cfg, nil, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 5, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &groupWorker{engine: engine, sessionID: s.ID, groupID: 5, groupName: "g"}
+	if !w.send("[消息ID:1512018442] 正文", &model.Trigger{}, false, "") {
+		t.Fatal("send failed")
+	}
+	select {
+	case segments := <-sender.ch:
+		if len(segments) != 1 || segments[0].Type != "text" {
+			t.Fatalf("segments = %#v", segments)
+		}
+		if got := segments[0].Data["text"]; got != "正文" {
+			t.Fatalf("text = %#v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reply not sent")
+	}
+}
+
+func TestNoneReplySuppressesGroupSendButPersistsContext(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 1)}
+	engine := New(st, &config.Config{BotName: "Mebot"}, nil, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 6, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &groupWorker{engine: engine, sessionID: s.ID, groupID: 6}
+	if !w.send(model.NoneReply, &model.Trigger{}, false, "") {
+		t.Fatal("send returned false")
+	}
+	sender.mu.Lock()
+	sent, forwards := len(sender.msgs), len(sender.forwards)
+	sender.mu.Unlock()
+	if sent != 0 || forwards != 0 {
+		t.Fatalf("none reply was sent: msgs=%d forwards=%d", sent, forwards)
+	}
+	maxID, err := st.MaxMessageID(ctx, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessagesUpTo(ctx, s.ID, maxID, 0)
+	if err != nil || len(msgs) != 1 || msgs[0].Role != "assistant" || msgs[0].PlainText() != model.NoneReply {
+		t.Fatalf("persisted none reply = %#v err=%v", msgs, err)
+	}
+}
+
+func TestGroupToolTracePersistsWithFinalReply(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sender := &fakeSender{ch: make(chan []onebot.Segment, 1)}
+	engine := New(st, &config.Config{BotName: "Mebot", Groups: config.GroupsConfig{Reply: config.ReplyConfig{Quote: false}}}, nil, sender, nil)
+	engine.Start(ctx)
+	defer engine.Close()
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 7, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &groupWorker{engine: engine, sessionID: s.ID, groupID: 7}
+	trace := marshalGroupTrace([]llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.CallFunc{Name: "web_search", Arguments: `{"query":"x"}`}}}},
+		llm.ToolResult("c1", "搜索结果"),
+	})
+	if trace == "" {
+		t.Fatal("empty tool trace")
+	}
+	if !w.send("答复", &model.Trigger{}, false, trace) {
+		t.Fatal("send failed")
+	}
+	maxID, err := st.MaxMessageID(ctx, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessagesUpTo(ctx, s.ID, maxID, 1)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("messages=%#v err=%v", msgs, err)
+	}
+	if msgs[0].ContextTrace != trace {
+		t.Fatalf("context trace = %q", msgs[0].ContextTrace)
 	}
 }

@@ -212,7 +212,7 @@ func (m *Manager) deliverDueReports(now time.Time) {
 		if t.FinishedAt == 0 {
 			t.FinishedAt = now.UnixMilli()
 		}
-		text := taskNotice(&t, t.Status, t.Result, t.Error, t.Artifacts)
+		text := taskNotice(&t, t.Status, t.Result, t.Error)
 		if !m.notify(t.SessionID, text) {
 			continue
 		}

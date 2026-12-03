@@ -31,6 +31,7 @@ type App struct {
 	reply  *reply.Engine
 	agent  *agent.Manager
 
+	repeat  *repeatTracker
 	started time.Time
 }
 
@@ -47,6 +48,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, ob *onebot.Serve
 		media:   mp,
 		reply:   re,
 		agent:   am,
+		repeat:  newRepeatTracker(),
 		started: time.Now(),
 	}
 }
@@ -147,7 +149,14 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 			return
 		}
 	}
+	a.observeGroupRepeat(ctx, p, session)
 	wake := reply.StripWakePrefix(p, a.cfg.Groups.Triggers.WakePrefix)
+	if a.reply.AmnesiaActive(session.ID) {
+		if a.reply.AppendAmnesiaMessage(session.ID, amnesiaUserMessage(p, session)) {
+			a.submitGroupTrigger(ctx, p, session, wake)
+			return
+		}
+	}
 	_, inserted, err := a.ingestMessage(ctx, p, session)
 	if err != nil {
 		a.log.Error("ingest group message", "err", err)
@@ -156,7 +165,15 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 	if !inserted {
 		return
 	}
+	a.submitGroupTrigger(ctx, p, session, wake)
+}
+
+func (a *App) submitGroupTrigger(ctx context.Context, p *onebot.Parsed, session *model.Session, wake bool) {
 	reason, hint := reply.GroupTriggerReason(ctx, a.store, a.cfg, session.ID, p, wake)
+	if reason == "" && a.cfg.Groups.Triggers.ReplyToBot && a.reply.AmnesiaActive(session.ID) &&
+		a.reply.AmnesiaHasAssistantMessage(session.ID, p.QuoteID()) {
+		reason = model.TriggerReplyToBot
+	}
 	if reason == "" {
 		return
 	}
@@ -172,6 +189,25 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 		SelfID:           selfID,
 		At:               time.UnixMilli(p.TimeMS),
 	}, p.PeerID, p.GroupName)
+}
+
+func amnesiaUserMessage(p *onebot.Parsed, session *model.Session) model.Message {
+	senderID := p.SenderID
+	var platformID *int64
+	if p.MessageID != 0 {
+		mid := p.MessageID
+		platformID = &mid
+	}
+	return model.Message{
+		SessionID:         session.ID,
+		Role:              "user",
+		SenderID:          &senderID,
+		SenderName:        p.SenderName,
+		Parts:             append([]model.Part(nil), p.Parts...),
+		PlatformMessageID: platformID,
+		EventTime:         p.TimeMS,
+		CreatedAt:         time.Now().UnixMilli(),
+	}
 }
 
 func (a *App) handlePrivate(ctx context.Context, p *onebot.Parsed) {
@@ -375,6 +411,11 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 	case "status":
 		a.sendGroup(ctx, p.PeerID, a.statusText())
 	case "clear":
+		if a.reply.AmnesiaActive(session.ID) {
+			a.reply.ClearAmnesiaMessages(session.ID)
+			a.sendGroup(ctx, p.PeerID, "已清空临时失忆上下文。")
+			return true
+		}
 		boundary, _ := a.store.MaxMessageID(ctx, session.ID)
 		a.reply.SubmitControl(session.ID, p.PeerID, p.GroupName, func(cctx context.Context) error {
 			n, err := a.store.ClearSessionUpTo(cctx, session.ID, boundary)
@@ -384,6 +425,12 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 			a.sendGroup(cctx, p.PeerID, fmt.Sprintf("已清空本群历史（删除 %d 条消息）。", n))
 			return nil
 		})
+	case "lssy":
+		if a.reply.ToggleAmnesia(session.ID) {
+			a.sendGroup(ctx, p.PeerID, "已进入临时失忆状态。当前上下文全新，发送 /lssy 恢复原来的上下文。")
+		} else {
+			a.sendGroup(ctx, p.PeerID, "已退出临时失忆状态，恢复之前的群聊上下文。")
+		}
 	default:
 		a.sendGroup(ctx, p.PeerID, "指令不存在：/"+name)
 	}
@@ -534,6 +581,7 @@ func (a *App) Close() {
 
 const groupHelp = `群聊命令（仅主人）：
 /clear  清空本群对话
+/lssy   切换临时失忆状态
 /sid    查看群号与会话 id
 /status 查看运行状态
 /help   显示本帮助`

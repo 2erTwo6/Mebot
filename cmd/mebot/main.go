@@ -16,12 +16,12 @@ import (
 	"github.com/2erTwo6/mebot/internal/agent"
 	"github.com/2erTwo6/mebot/internal/app"
 	"github.com/2erTwo6/mebot/internal/config"
-	"github.com/2erTwo6/mebot/internal/extensiondocs"
 	"github.com/2erTwo6/mebot/internal/llm"
 	"github.com/2erTwo6/mebot/internal/logging"
 	"github.com/2erTwo6/mebot/internal/media"
 	"github.com/2erTwo6/mebot/internal/onebot"
 	"github.com/2erTwo6/mebot/internal/reply"
+	"github.com/2erTwo6/mebot/internal/skills"
 	"github.com/2erTwo6/mebot/internal/store"
 	"github.com/2erTwo6/mebot/internal/websearch"
 )
@@ -50,12 +50,12 @@ func main() {
 	}
 	slog.SetDefault(log)
 
-	skillsPath, err := extensiondocs.Ensure(cfg.ConfigDir)
+	skillsDir, err := skills.Ensure(cfg.ConfigDir)
 	if err != nil {
-		log.Error("extract extension development guide", "err", err)
+		log.Error("prepare skills directory", "err", err)
 		os.Exit(1)
 	}
-	log.Info("extension development guide ready", "path", skillsPath)
+	log.Info("skills ready", "dir", skillsDir)
 
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
@@ -90,6 +90,7 @@ func main() {
 	replyEngine := reply.New(st, cfg, groupLLM, ob, log)
 	agentManager := agent.New(st, cfg, orchestrator, workerLLM, ob, log)
 	agentManager.SetReadyCheck(ob.Connected)
+	agentManager.SetSkillsDir(skillsDir)
 	if cfg.WebSearch.Enabled {
 		search := websearch.New(cfg.WebSearch, log)
 		replyEngine.SetWebSearch(search)
