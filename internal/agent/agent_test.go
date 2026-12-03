@@ -337,6 +337,10 @@ func TestFrontdeskSystemIsStaticExceptConfiguredPersona(t *testing.T) {
 		"异常退出、当前状态不明",
 		"<NONE>",
 		"send_file 成功且已经携带了你要说的文字",
+		"控制在 5 行以内",
+		"省略排查过程、验证步骤、命令细节",
+		"不要把产物路径、工作区路径或绝对路径写进给用户的回复",
+		"文件用 send_file 直接发",
 	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("frontdesk system missing %q: %q", want, system)
