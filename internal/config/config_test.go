@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -61,11 +62,51 @@ func TestLoadExpandsEnvAndResolvesPaths(t *testing.T) {
 	if cfg.Groups.Reply.Cooldown.D().Seconds() != 2 {
 		t.Fatalf("cooldown = %v", cfg.Groups.Reply.Cooldown)
 	}
+	if !cfg.Groups.Proactive.Probability.Enabled || cfg.Groups.Proactive.Probability.Threshold != 0.005 {
+		t.Fatalf("probability defaults = %#v", cfg.Groups.Proactive.Probability)
+	}
+	if !cfg.Groups.Proactive.Scenario.Enabled || cfg.Groups.Proactive.Scenario.Window.D() != 3*time.Minute {
+		t.Fatalf("scenario defaults = %#v", cfg.Groups.Proactive.Scenario)
+	}
 	if cfg.LLM.Private.Orchestrator.BaseURL != "https://example.com/v1" {
 		t.Fatalf("orchestrator did not inherit base url: %#v", cfg.LLM.Private.Orchestrator)
 	}
 	if !cfg.GroupAllowed(67890) || cfg.GroupAllowed(1) {
 		t.Fatal("group allowlist failed")
+	}
+}
+
+func TestProactiveConfigOverridesAndValidation(t *testing.T) {
+	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
+	t.Setenv("TEST_LLM_KEY", "key")
+	override := strings.Replace(minimalYAML,
+		"  reply:\n    cooldown: 2s",
+		"  reply:\n    cooldown: 2s\n"+
+			"  proactive:\n"+
+			"    probability:\n"+
+			"      enabled: false\n"+
+			"      threshold: 12.5\n"+
+			"    scenario:\n"+
+			"      enabled: false\n"+
+			"      window: 45s", 1)
+	cfg, err := Parse([]byte(override), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Groups.Proactive.Probability.Enabled || cfg.Groups.Proactive.Probability.Threshold != 12.5 {
+		t.Fatalf("probability = %#v", cfg.Groups.Proactive.Probability)
+	}
+	if cfg.Groups.Proactive.Scenario.Enabled || cfg.Groups.Proactive.Scenario.Window.D() != 45*time.Second {
+		t.Fatalf("scenario = %#v", cfg.Groups.Proactive.Scenario)
+	}
+
+	badThreshold := strings.Replace(override, "threshold: 12.5", "threshold: 101", 1)
+	if _, err := Parse([]byte(badThreshold), t.TempDir()); err == nil {
+		t.Fatal("expected probability threshold range error")
+	}
+	badWindow := strings.Replace(override, "window: 45s", "window: -1s", 1)
+	if _, err := Parse([]byte(badWindow), t.TempDir()); err == nil {
+		t.Fatal("expected scenario window error")
 	}
 }
 

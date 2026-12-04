@@ -300,7 +300,20 @@ const (
 	TriggerWakePrefix TriggerReason = "wake_prefix"
 	TriggerKeyword    TriggerReason = "keyword"
 	TriggerManual     TriggerReason = "manual"
+	// TriggerProbability is the random per-message wake-up. The model is told
+	// to say something and must not answer <NONE>.
+	TriggerProbability TriggerReason = "probability"
+	// TriggerScenario fires for every message shortly after the bot spoke. The
+	// model judges whether to join and may answer <NONE>.
+	TriggerScenario TriggerReason = "scenario"
 )
+
+// IsProactiveReason reports whether a trigger came from an unprompted
+// mechanism. Such triggers must never be merged into another reply and do not
+// wait for the direct-reply cooldown.
+func IsProactiveReason(r TriggerReason) bool {
+	return r == TriggerProbability || r == TriggerScenario
+}
 
 // Trigger is a request to generate one group reply.
 type Trigger struct {

@@ -125,12 +125,26 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 		}
 	}
 
-	hint := triggerHint(opts.Trigger, opts.SelfID)
-	if hint != "" {
-		out = appendHint(out, hint)
+	switch opts.Trigger.Reason {
+	case model.TriggerProbability:
+		// The random wake-up appends a separate ephemeral user turn. It is
+		// rebuilt for this request only and never stored with the history.
+		out = append(out, llm.UserText(probabilityHint))
+	case model.TriggerScenario:
+		// The scenario wake-up asks the model to make its own call; answering
+		// <NONE> suppresses the reply and is not persisted either.
+		out = append(out, llm.UserText(scenarioHint))
+	default:
+		if hint := triggerHint(opts.Trigger, opts.SelfID); hint != "" {
+			out = appendHint(out, hint)
+		}
 	}
 	return out
 }
+
+const probabilityHint = "[系统提示：当前这条群消息没有点名叫你，但你可以主动加入聊天。请根据当前聊天情景，自然、简洁地接一句话；必须发言，不能输出 <NONE> 回避，也不要解释这条提示。]"
+
+const scenarioHint = "[系统提示：你刚刚在这个群里说过话。请根据上下文判断现在是否要接着发言：需要发言就自然、简洁地接一句；不需要发言就只输出 <NONE>，不要输出任何其他内容。]"
 
 func triggerHint(t model.Trigger, selfID int64) string {
 	switch t.Reason {

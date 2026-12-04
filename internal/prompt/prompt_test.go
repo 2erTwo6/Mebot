@@ -52,6 +52,41 @@ func TestBuildGroupUsesCaptionAndSenderMetadata(t *testing.T) {
 	}
 }
 
+func TestBuildGroupProactiveHintsUseSeparateUserTurns(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明",
+			Parts: []model.Part{{Type: model.PartText, Text: "今天好热"}}},
+	}
+	base := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+
+	probability := BuildGroup(msgs, GroupOptions{
+		BotName: "B", GroupID: 1, Trigger: model.Trigger{Reason: model.TriggerProbability},
+	})
+	if len(probability) != len(base)+1 {
+		t.Fatalf("probability messages = %d, want %d", len(probability), len(base)+1)
+	}
+	last := probability[len(probability)-1]
+	if last.Role != "user" {
+		t.Fatalf("probability hint role = %q", last.Role)
+	}
+	if text := messageText(last); !strings.Contains(text, "主动") || !strings.Contains(text, "不能输出 <NONE>") {
+		t.Fatalf("probability hint = %q", text)
+	}
+	if text := messageText(probability[1]); strings.Contains(text, "系统提示") {
+		t.Fatalf("probability hint leaked into history: %q", text)
+	}
+
+	scenario := BuildGroup(msgs, GroupOptions{
+		BotName: "B", GroupID: 1, Trigger: model.Trigger{Reason: model.TriggerScenario},
+	})
+	if len(scenario) != len(base)+1 {
+		t.Fatalf("scenario messages = %d, want %d", len(scenario), len(base)+1)
+	}
+	if text := messageText(scenario[len(scenario)-1]); !strings.Contains(text, "判断") || !strings.Contains(text, "<NONE>") {
+		t.Fatalf("scenario hint = %q", text)
+	}
+}
+
 func TestBuildGroupUsesCaptionOnlyAndPlaceholder(t *testing.T) {
 	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
 		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}

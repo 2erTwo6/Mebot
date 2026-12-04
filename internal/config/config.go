@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,6 +89,8 @@ type GroupsConfig struct {
 	AllowAll bool          `yaml:"allow_all"`
 	Triggers TriggerConfig `yaml:"triggers"`
 	Reply    ReplyConfig   `yaml:"reply"`
+	// Proactive wakes the group model even when no explicit trigger matched.
+	Proactive ProactiveConfig `yaml:"proactive"`
 }
 
 // TriggerConfig selects the events that wake the group model.
@@ -104,6 +107,27 @@ type ReplyConfig struct {
 	Quote    bool     `yaml:"quote"`
 	AtSender bool     `yaml:"at_sender"`
 	Cooldown Duration `yaml:"cooldown"`
+}
+
+// ProactiveConfig controls the two unprompted group reply mechanisms.
+type ProactiveConfig struct {
+	Probability ProbabilityConfig `yaml:"probability"`
+	Scenario    ScenarioConfig    `yaml:"scenario"`
+}
+
+// ProbabilityConfig controls the per-message random wake-up. Threshold is a
+// percentage: 0.005 means 0.005% (roughly one in twenty thousand messages).
+type ProbabilityConfig struct {
+	Enabled   bool    `yaml:"enabled"`
+	Threshold float64 `yaml:"threshold"`
+}
+
+// ScenarioConfig keeps waking the group model for Window after the bot last
+// spoke. Every message in that window is judged by the model, which may answer
+// <NONE> to stay silent.
+type ScenarioConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Window  Duration `yaml:"window"`
 }
 
 // LLMConfig holds the models used for each role.
@@ -358,6 +382,16 @@ func defaults() *Config {
 				Quote:    true,
 				Cooldown: Duration(8 * time.Second),
 			},
+			Proactive: ProactiveConfig{
+				Probability: ProbabilityConfig{
+					Enabled:   true,
+					Threshold: 0.005,
+				},
+				Scenario: ScenarioConfig{
+					Enabled: true,
+					Window:  Duration(3 * time.Minute),
+				},
+			},
 		},
 		LLM: LLMConfig{
 			Group: Endpoint{ContextBudget: 512 << 10, Timeout: Duration(120 * time.Second)},
@@ -454,6 +488,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Groups.Reply.Cooldown < 0 {
 		return fmt.Errorf("groups.reply.cooldown must not be negative")
+	}
+	if t := c.Groups.Proactive.Probability.Threshold; math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 100 {
+		return fmt.Errorf("groups.proactive.probability.threshold must be between 0 and 100 (percent)")
+	}
+	if c.Groups.Proactive.Scenario.Window < 0 {
+		return fmt.Errorf("groups.proactive.scenario.window must not be negative")
 	}
 	if c.Image.MaxBytes <= 0 {
 		c.Image.MaxBytes = 20 << 20

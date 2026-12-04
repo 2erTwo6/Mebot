@@ -517,7 +517,7 @@ func TestGroupReplyStripsUnknownMessageIDMetadata(t *testing.T) {
 	}
 }
 
-func TestNoneReplySuppressesGroupSendButPersistsContext(t *testing.T) {
+func TestNoneReplySuppressesGroupSendAndIsNotPersisted(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/test.db")
 	if err != nil {
 		t.Fatal(err)
@@ -543,13 +543,9 @@ func TestNoneReplySuppressesGroupSendButPersistsContext(t *testing.T) {
 	if sent != 0 || forwards != 0 {
 		t.Fatalf("none reply was sent: msgs=%d forwards=%d", sent, forwards)
 	}
-	maxID, err := st.MaxMessageID(ctx, s.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msgs, err := st.ListMessagesUpTo(ctx, s.ID, maxID, 0)
-	if err != nil || len(msgs) != 1 || msgs[0].Role != "assistant" || msgs[0].PlainText() != model.NoneReply {
-		t.Fatalf("persisted none reply = %#v err=%v", msgs, err)
+	msgs, err := st.ListMessagesUpTo(ctx, s.ID, 100, 0)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("none reply must not be persisted: %#v err=%v", msgs, err)
 	}
 }
 

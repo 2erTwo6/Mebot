@@ -36,7 +36,19 @@ groups:
   reply:
     quote: true          # 回复时引用触发消息
     at_sender: false     # 是否额外 @ 发送者
-    cooldown: 8s         # 同群两次回复的最小间隔
+    cooldown: 8s         # 同群两次直接回复的最小间隔；主动/情景回复不受此限制
+  proactive:
+    # 概率主动回复：每条非 bot 消息按百分比概率唤醒模型主动接话。
+    # threshold 是百分比：0.005 表示 0.005%（约两万分之一）；0 表示关闭。
+    probability:
+      enabled: true
+      threshold: 0.005
+    # 情景主动回复：bot 最近在群里说过话后的 window 内，每条消息都会让模型
+    # 结合上下文判断是否接话；模型可以输出 <NONE> 保持沉默。
+    # 概率触发、@/回复/前缀/关键词触发、情景触发本身以及自动复读都会刷新窗口。
+    scenario:
+      enabled: true
+      window: 3m
 
 llm:
   # 群聊模型只看图片转述文本，不接收原图。

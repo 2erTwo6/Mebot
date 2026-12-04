@@ -242,6 +242,12 @@ func (a *App) submitGroupTrigger(ctx context.Context, p *onebot.Parsed, session 
 		reason = model.TriggerReplyToBot
 	}
 	if reason == "" {
+		if proactive := a.reply.ProactiveReason(p.PeerID); proactive != "" {
+			reason = proactive
+			a.log.Debug("proactive group trigger", "group_id", p.PeerID, "reason", proactive)
+		}
+	}
+	if reason == "" {
 		return
 	}
 	selfID := int64(p.Event.SelfID)
@@ -597,12 +603,16 @@ func (a *App) sendGroup(ctx context.Context, groupID int64, text string) {
 	if onebot.ShouldForwardText(text) {
 		if _, err := a.onebot.SendGroupForward(ctx, groupID, a.cfg.BotName, []onebot.Segment{onebot.Text(text)}); err != nil {
 			a.log.Error("send group forward", "group_id", groupID, "err", err)
+			return
 		}
+		a.reply.MarkBotSpoke(groupID)
 		return
 	}
 	if _, err := a.onebot.SendGroup(ctx, groupID, []onebot.Segment{onebot.Text(text)}); err != nil {
 		a.log.Error("send group text", "group_id", groupID, "err", err)
+		return
 	}
+	a.reply.MarkBotSpoke(groupID)
 }
 
 func (a *App) sendPrivate(ctx context.Context, userID int64, text string) {

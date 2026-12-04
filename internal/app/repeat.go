@@ -89,6 +89,7 @@ func (a *App) observeGroupRepeat(ctx context.Context, p *onebot.Parsed, session 
 			return
 		}
 		a.persistGroupRepeat(sendCtx, session, echo, messageID)
+		a.reply.MarkBotSpoke(p.PeerID)
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,10 @@ type Engine struct {
 	search *websearch.Client
 	api    Sender
 	log    *slog.Logger
+
+	presence    *presenceTracker
+	nowTime     func() time.Time
+	randomFloat func() float64
 
 	mu      sync.Mutex
 	workers map[string]*groupWorker
@@ -66,7 +71,11 @@ type groupWorker struct {
 	sessionID string
 	groupID   int64
 	groupName string
-	ch        chan request
+
+	queueMu sync.Mutex
+	queue   []request
+	wake    chan struct{}
+
 	mu        sync.Mutex
 	lastReply time.Time
 }
@@ -77,13 +86,16 @@ func New(st *store.Store, cfg *config.Config, client *llm.Client, api Sender, lo
 		log = slog.Default()
 	}
 	return &Engine{
-		store:   st,
-		cfg:     cfg,
-		llm:     client,
-		api:     api,
-		log:     log.With("component", "reply"),
-		workers: make(map[string]*groupWorker),
-		amnesia: make(map[string]*amnesiaState),
+		store:       st,
+		cfg:         cfg,
+		llm:         client,
+		api:         api,
+		log:         log.With("component", "reply"),
+		presence:    newPresenceTracker(),
+		nowTime:     time.Now,
+		randomFloat: rand.Float64,
+		workers:     make(map[string]*groupWorker),
+		amnesia:     make(map[string]*amnesiaState),
 	}
 }
 
@@ -110,17 +122,14 @@ func (e *Engine) Close() {
 }
 
 // Submit enqueues a group trigger. It is safe to call from the ingest
-// goroutine and coalesces bursts in the group worker.
+// goroutine; the queue never blocks and, while the engine is running, never
+// drops a trigger.
 func (e *Engine) Submit(t model.Trigger, groupID int64, groupName string) {
 	w := e.worker(t.SessionID, groupID, groupName)
 	if w == nil {
 		return
 	}
-	select {
-	case w.ch <- request{trigger: &t}:
-	default:
-		e.log.Warn("group worker queue full; dropping trigger", "group_id", groupID, "reason", t.Reason)
-	}
+	w.enqueue(request{trigger: &t})
 }
 
 // SubmitControl enqueues a conversation-mutating control operation (such as
@@ -130,11 +139,7 @@ func (e *Engine) SubmitControl(sessionID string, groupID int64, groupName string
 	if w == nil {
 		return
 	}
-	select {
-	case w.ch <- request{control: fn}:
-	default:
-		e.log.Warn("group worker queue full; dropping control", "group_id", groupID)
-	}
+	w.enqueue(request{control: fn})
 }
 
 // ToggleAmnesia switches one group into or out of temporary amnesia. Every
@@ -273,12 +278,36 @@ func (e *Engine) worker(sessionID string, groupID int64, groupName string) *grou
 		sessionID: sessionID,
 		groupID:   groupID,
 		groupName: groupName,
-		ch:        make(chan request, 32),
+		wake:      make(chan struct{}, 1),
 	}
 	e.workers[sessionID] = w
 	e.wg.Add(1)
 	go w.run()
 	return w
+}
+
+// enqueue appends a request and wakes the worker. The queue is intentionally
+// unbounded: scenario mode can generate one request per group message and no
+// message may be dropped just because a reply is slow.
+func (w *groupWorker) enqueue(req request) {
+	w.queueMu.Lock()
+	w.queue = append(w.queue, req)
+	w.queueMu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *groupWorker) takeAll() []request {
+	w.queueMu.Lock()
+	defer w.queueMu.Unlock()
+	if len(w.queue) == 0 {
+		return nil
+	}
+	reqs := w.queue
+	w.queue = nil
+	return reqs
 }
 
 func (w *groupWorker) run() {
@@ -287,42 +316,57 @@ func (w *groupWorker) run() {
 		select {
 		case <-w.engine.ctx.Done():
 			return
-		case req := <-w.ch:
-			if req.control != nil {
-				if err := req.control(w.engine.ctx); err != nil {
-					w.engine.log.Error("group control failed", "session", w.sessionID, "err", err)
-				}
-				continue
+		case <-w.wake:
+		}
+		for {
+			reqs := w.takeAll()
+			if len(reqs) == 0 {
+				break
 			}
-			if req.trigger == nil {
-				continue
-			}
-			latest := req.trigger
-			controls := make([]func(context.Context) error, 0, 2)
-			// Drain bursts: merge consecutive triggers, keep controls for after
-			// the reply so a /clear never overtakes a generation that started
-			// before it.
-		drain:
-			for {
-				select {
-				case next := <-w.ch:
-					if next.trigger != nil {
-						latest = mergeTriggers(latest, next.trigger)
-					} else if next.control != nil {
-						controls = append(controls, next.control)
-					}
-				default:
-					break drain
-				}
-			}
-			w.reply(latest)
-			for _, fn := range controls {
-				if err := fn(w.engine.ctx); err != nil {
-					w.engine.log.Error("group control failed", "session", w.sessionID, "err", err)
-				}
+			w.process(reqs)
+			select {
+			case <-w.engine.ctx.Done():
+				return
+			default:
 			}
 		}
 	}
+}
+
+// process applies requests in arrival order. Adjacent explicit triggers still
+// coalesce as before, but proactive/scenario triggers never merge: every
+// message inside the scenario window deserves its own model turn. Controls run
+// in place, so /clear never overtakes a generation that started before it.
+func (w *groupWorker) process(reqs []request) {
+	for i := 0; i < len(reqs); {
+		if w.engine.ctx.Err() != nil {
+			return
+		}
+		req := reqs[i]
+		if req.control != nil {
+			if err := req.control(w.engine.ctx); err != nil {
+				w.engine.log.Error("group control failed", "session", w.sessionID, "err", err)
+			}
+			i++
+			continue
+		}
+		if req.trigger == nil {
+			i++
+			continue
+		}
+		trigger := req.trigger
+		j := i + 1
+		for j < len(reqs) && reqs[j].trigger != nil && mergeableTriggers(trigger, reqs[j].trigger) {
+			trigger = mergeTriggers(trigger, reqs[j].trigger)
+			j++
+		}
+		w.reply(trigger)
+		i = j
+	}
+}
+
+func mergeableTriggers(a, b *model.Trigger) bool {
+	return !model.IsProactiveReason(a.Reason) && !model.IsProactiveReason(b.Reason)
 }
 
 func mergeTriggers(a, b *model.Trigger) *model.Trigger {
@@ -356,17 +400,21 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if w.engine.llm == nil {
 		return
 	}
-	// Respect cooldown by waiting instead of dropping; the snapshot below will
-	// include messages that arrived while waiting.
-	if cd := w.engine.cfg.Groups.Reply.Cooldown.D(); cd > 0 {
-		w.mu.Lock()
-		last := w.lastReply
-		w.mu.Unlock()
-		if wait := cd - time.Since(last); wait > 0 {
-			select {
-			case <-w.engine.ctx.Done():
-				return
-			case <-time.After(wait):
+	// Respect cooldown for direct triggers by waiting instead of dropping; the
+	// snapshot below will include messages that arrived while waiting.
+	// Proactive/scenario triggers intentionally bypass pacing: every message in
+	// the scenario window gets its own model turn.
+	if !model.IsProactiveReason(t.Reason) {
+		if cd := w.engine.cfg.Groups.Reply.Cooldown.D(); cd > 0 {
+			w.mu.Lock()
+			last := w.lastReply
+			w.mu.Unlock()
+			if wait := cd - time.Since(last); wait > 0 {
+				select {
+				case <-w.engine.ctx.Done():
+					return
+				case <-time.After(wait):
+				}
 			}
 		}
 	}
@@ -416,7 +464,9 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if err != nil {
 		w.engine.log.Error("group llm failed", "group_id", w.groupID, "reason", t.Reason, "err", err)
 		if t.Reason == model.TriggerMention || t.Reason == model.TriggerReplyToBot || t.Reason == model.TriggerWakePrefix {
-			_, _ = w.engine.api.SendGroup(w.engine.ctx, w.groupID, []onebot.Segment{onebot.Text("模型调用失败，稍后再试。")})
+			if _, sendErr := w.engine.api.SendGroup(w.engine.ctx, w.groupID, []onebot.Segment{onebot.Text("模型调用失败，稍后再试。")}); sendErr == nil {
+				w.engine.MarkBotSpoke(w.groupID)
+			}
 		}
 		return
 	}
@@ -425,9 +475,13 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		return
 	}
 	if w.send(text, t, amnesia, marshalGroupTrace(toolTrace)) {
-		w.mu.Lock()
-		w.lastReply = time.Now()
-		w.mu.Unlock()
+		// Proactive sends must not delay a later direct reply through the
+		// cooldown gate.
+		if !model.IsProactiveReason(t.Reason) {
+			w.mu.Lock()
+			w.lastReply = time.Now()
+			w.mu.Unlock()
+		}
 	}
 	w.maybeCompressContext(w.engine.ctx, messages, summary, images, amnesia, promptTokens)
 }
@@ -645,7 +699,9 @@ func (w *groupWorker) groupMessageExists(platformMessageID int64) bool {
 
 func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextTrace string) bool {
 	if model.IsNoneReply(text) {
-		w.persistGroupAssistant(text, t, amnesia, contextTrace, nil)
+		// <NONE> means "stay silent". It is deliberately never stored: keeping
+		// it would teach the model that silent turns are part of the history
+		// and bias later proactive judgments.
 		return true
 	}
 	display := format.StripMarkdown(text)
@@ -705,6 +761,9 @@ func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextT
 			firstPlatformID = &mid
 		}
 	}
+	// Any successful bot message refreshes the scenario window, including
+	// repeats, command output and proactive replies.
+	w.engine.MarkBotSpoke(w.groupID)
 	// Store the original Markdown so the model's own history keeps the rich
 	// form, while QQ only ever sees the cleaned text.
 	w.persistGroupAssistant(text, t, amnesia, contextTrace, firstPlatformID)
