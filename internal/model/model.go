@@ -92,6 +92,9 @@ const (
 	PartFile    = "file"
 	PartForward = "forward"
 	PartCard    = "card"
+	// PartNotice marks a synthetic platform notice (for example a group mute
+	// announcement) rather than something a chat participant said.
+	PartNotice  = "notice"
 	PartUnknown = "unknown"
 )
 
@@ -158,6 +161,8 @@ func (m Message) PlainText() string {
 		switch p.Type {
 		case PartText:
 			b.WriteString(p.Text)
+		case PartNotice:
+			b.WriteString(p.Text)
 		case PartImage:
 			b.WriteString("[图片]")
 		case PartAt:
@@ -183,6 +188,17 @@ func (m Message) PlainText() string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// HasNotice reports whether the message is a synthetic platform notice such
+// as a group mute announcement, kept in history as context only.
+func (m Message) HasNotice() bool {
+	for _, p := range m.Parts {
+		if p.Type == PartNotice {
+			return true
+		}
+	}
+	return false
 }
 
 // Image processing states. A row starts as pending_download and ends in done,

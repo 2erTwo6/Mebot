@@ -430,6 +430,18 @@ func (s *Store) SetMessageContextTrace(ctx context.Context, messageID int64, tra
 	return err
 }
 
+// SetMessageParts replaces a stored message's content. Group mute notices are
+// inserted with QQ-only text so the OneBot event loop never waits on member
+// lookups; the app rewrites them once the display names are known.
+func (s *Store) SetMessageParts(ctx context.Context, messageID int64, parts []model.Part) error {
+	content, err := json.Marshal(parts)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE messages SET content = ? WHERE id = ?`, string(content), messageID)
+	return err
+}
+
 // MarkMessageRecalled marks the platform message as recalled and records the
 // QQ that operated the recall (0 when the platform did not report one). The
 // original content is retained so the conversation keeps its history, while
@@ -460,6 +472,47 @@ func (s *Store) SetMessageRecallOperator(ctx context.Context, sessionID string, 
 		WHERE session_id = ? AND platform_message_id = ? AND recall_operator_id = ?`,
 		strings.TrimSpace(name), strings.TrimSpace(role), sessionID, platformMessageID, operatorID)
 	return err
+}
+
+// PutGroupMute records an active mute for one group member, replacing any
+// previous record for that member. expiresAt is 0 for permanent mutes.
+func (s *Store) PutGroupMute(ctx context.Context, sessionID string, targetID, durationSeconds, expiresAt int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO group_mutes(session_id, target_id, duration_seconds, expires_at, created_at)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(session_id, target_id) DO UPDATE SET
+			duration_seconds = excluded.duration_seconds,
+			expires_at = excluded.expires_at,
+			created_at = excluded.created_at`,
+		sessionID, targetID, durationSeconds, expiresAt, NowMS())
+	return err
+}
+
+// TakeGroupMute returns and clears the active mute record for one member. ok is
+// false when no record exists, for example when the mute was issued before
+// Mebot started.
+func (s *Store) TakeGroupMute(ctx context.Context, sessionID string, targetID int64) (expiresAt int64, ok bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	err = tx.QueryRowContext(ctx, `SELECT expires_at FROM group_mutes WHERE session_id = ? AND target_id = ?`,
+		sessionID, targetID).Scan(&expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM group_mutes WHERE session_id = ? AND target_id = ?`,
+		sessionID, targetID); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return expiresAt, true, nil
 }
 
 func (s *Store) GetMessage(ctx context.Context, id int64) (*model.Message, error) {

@@ -570,6 +570,48 @@ func TestBuildGroupAttributesRecallOperator(t *testing.T) {
 	}
 }
 
+func TestBuildGroupRendersMuteNoticeWithoutSenderMetadata(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderName: "群管理", EventTime: 1,
+			Parts: []model.Part{{Type: model.PartNotice,
+				Text: "[群禁言] 管理员 甲(QQ:77) 禁言了 小明(QQ:42)，时长 30分钟，预计 2026-12-04 14:40:00 解禁（北京时间）"}}},
+		{ID: 2, Role: "user", SenderID: strPtr(42), SenderName: "小明",
+			Parts: []model.Part{{Type: model.PartText, Text: "我怎么不能说话了"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "[群禁言]") || !strings.Contains(system, "[群解禁]") {
+		t.Fatalf("system missing mute notice instruction: %q", system)
+	}
+	noticeText := messageText(out[1])
+	if !strings.HasPrefix(noticeText, "[时间: ") || !strings.Contains(noticeText, "[群禁言] 管理员 甲(QQ:77)") {
+		t.Fatalf("mute notice rendering = %q", noticeText)
+	}
+	if strings.Contains(noticeText, "[QQ:0|") || strings.Contains(noticeText, "[消息ID:") {
+		t.Fatalf("mute notice must not carry sender metadata: %q", noticeText)
+	}
+	if got := messageText(out[2]); !strings.Contains(got, "[QQ:42|小明]") {
+		t.Fatalf("regular message metadata changed: %q", got)
+	}
+}
+
+func TestBuildGroupKeepsTriggerHintOffMuteNotice(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderName: "群管理",
+			Parts: []model.Part{{Type: model.PartNotice, Text: "[群禁言] 管理员 甲(QQ:77) 禁言了 小明(QQ:42)"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1,
+		Trigger: model.Trigger{Reason: model.TriggerMention, SenderName: "小明"}})
+	noticeText := messageText(out[1])
+	if strings.Contains(noticeText, "系统提示") {
+		t.Fatalf("trigger hint leaked into the notice: %q", noticeText)
+	}
+	last := messageText(out[len(out)-1])
+	if !strings.Contains(last, "系统提示") || !strings.Contains(last, "@") {
+		t.Fatalf("trigger hint missing its own turn: %q", last)
+	}
+}
+
 func TestBuildPrivateMarksRecalledMessages(t *testing.T) {
 	out := BuildPrivate("sys", []model.Message{
 		{Role: "user", RecalledAt: 1, Parts: []model.Part{{Type: model.PartText, Text: "撤回的话"}}},

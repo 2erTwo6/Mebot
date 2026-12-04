@@ -311,6 +311,29 @@ func TestMarkMessageRecalled(t *testing.T) {
 	}
 }
 
+func TestGroupMuteState(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 9, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A newer ban replaces the earlier expected expiry.
+	if err := st.PutGroupMute(ctx, s.ID, 42, 1800, 1700001800000); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutGroupMute(ctx, s.ID, 42, 600, 1700000600000); err != nil {
+		t.Fatal(err)
+	}
+	expiresAt, ok, err := st.TakeGroupMute(ctx, s.ID, 42)
+	if err != nil || !ok || expiresAt != 1700000600000 {
+		t.Fatalf("take mute: expiresAt=%d ok=%v err=%v", expiresAt, ok, err)
+	}
+	if _, ok, err := st.TakeGroupMute(ctx, s.ID, 42); err != nil || ok {
+		t.Fatalf("second take: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestTaskAbnormalStatusAndStartupReconcile(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()

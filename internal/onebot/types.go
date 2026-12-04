@@ -87,6 +87,8 @@ type Event struct {
 	Sender        Sender         `json:"sender"`
 	MetaEventType string         `json:"meta_event_type"`
 	Status        map[string]any `json:"status"`
+	// Duration is the group_ban length in seconds; 0 means lift_ban.
+	Duration Int64 `json:"duration"`
 
 	Raw []byte `json:"-"`
 }

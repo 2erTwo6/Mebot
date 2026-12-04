@@ -585,7 +585,9 @@ func (w *groupWorker) summarizeContext(ctx context.Context, existing string, mes
 	var history strings.Builder
 	for _, m := range messages {
 		who := m.SenderName
-		if m.Role == "assistant" {
+		if m.HasNotice() {
+			who = "群管理"
+		} else if m.Role == "assistant" {
 			who = "Mebot"
 		} else if who == "" {
 			who = "群友"

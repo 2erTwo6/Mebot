@@ -114,13 +114,16 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 }
 
 // handleNotice applies state-changing platform notices. Recalls are kept in
-// history and annotated rather than deleting the original message.
+// history and annotated rather than deleting the original message; group mutes
+// become context-only notices that never wake the model.
 func (a *App) handleNotice(ctx context.Context, ev *onebot.Event) {
 	switch ev.NoticeType {
 	case "group_recall":
 		a.handleGroupRecall(ctx, ev)
 	case "friend_recall":
 		a.handleFriendRecall(ctx, ev)
+	case "group_ban":
+		a.handleGroupBan(ctx, ev)
 	}
 }
 
@@ -533,6 +536,10 @@ func formatMuteDuration(d time.Duration) string {
 		return "0秒"
 	}
 	var b strings.Builder
+	if days := int(d / (24 * time.Hour)); days > 0 {
+		fmt.Fprintf(&b, "%d天", days)
+		d -= time.Duration(days) * 24 * time.Hour
+	}
 	if hours := int(d / time.Hour); hours > 0 {
 		fmt.Fprintf(&b, "%d小时", hours)
 		d -= time.Duration(hours) * time.Hour
