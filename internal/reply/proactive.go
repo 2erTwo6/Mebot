@@ -59,6 +59,9 @@ func (e *Engine) ProactiveReason(groupID int64) model.TriggerReason {
 	if e == nil || e.cfg == nil || groupID == 0 {
 		return ""
 	}
+	if e.GroupMuted(groupID) {
+		return ""
+	}
 	cfg := e.cfg.Groups.Proactive
 	if cfg.Scenario.Enabled {
 		window := cfg.Scenario.Window.D()

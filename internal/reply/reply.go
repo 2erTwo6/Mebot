@@ -36,6 +36,7 @@ type Engine struct {
 	log    *slog.Logger
 
 	presence    *presenceTracker
+	mute        *muteTracker
 	nowTime     func() time.Time
 	randomFloat func() float64
 
@@ -92,6 +93,7 @@ func New(st *store.Store, cfg *config.Config, client *llm.Client, api Sender, lo
 		api:         api,
 		log:         log.With("component", "reply"),
 		presence:    newPresenceTracker(),
+		mute:        newMuteTracker(),
 		nowTime:     time.Now,
 		randomFloat: rand.Float64,
 		workers:     make(map[string]*groupWorker),
@@ -400,6 +402,11 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if w.engine.llm == nil {
 		return
 	}
+	// /bz suppresses only unprompted replies. Mentions and other direct
+	// triggers still go through while the group is muted.
+	if model.IsProactiveReason(t.Reason) && w.engine.GroupMuted(w.groupID) {
+		return
+	}
 	// Respect cooldown for direct triggers by waiting instead of dropping; the
 	// snapshot below will include messages that arrived while waiting.
 	// Proactive/scenario triggers intentionally bypass pacing: every message in
@@ -472,6 +479,11 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	}
 	text = strings.TrimSpace(text)
 	if text == "" || model.IsNoneReply(text) {
+		return
+	}
+	// A /bz may have arrived while this proactive generation was running.
+	// Drop the result instead of speaking after the group asked for quiet.
+	if model.IsProactiveReason(t.Reason) && w.engine.GroupMuted(w.groupID) {
 		return
 	}
 	if w.send(text, t, amnesia, marshalGroupTrace(toolTrace)) {

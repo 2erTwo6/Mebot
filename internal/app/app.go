@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -211,8 +212,16 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 		a.log.Error("ensure group session", "err", err)
 		return
 	}
-	if name, args, ok := parseCommand(p.Text); ok && p.SenderID == a.cfg.OwnerQQ {
-		if a.handleGroupCommand(ctx, p, session, name, args) {
+	if name, args, ok := parseCommand(p.Text); ok {
+		if a.canHandleGroupCommand(p, name) {
+			if a.handleGroupCommand(ctx, p, session, name, args) {
+				return
+			}
+		} else if isQuietCommand(name) {
+			// Quiet commands are privileged. Stay silent instead of letting an
+			// unauthorized /bz fall through into the chat model.
+			a.log.Debug("ignore quiet command from unauthorized sender",
+				"group_id", p.PeerID, "sender_id", p.SenderID, "role", p.SenderRole)
 			return
 		}
 	}
@@ -477,6 +486,67 @@ func parseCommand(text string) (name, args string, ok bool) {
 	return name, args, name != ""
 }
 
+// canHandleGroupCommand reports whether this sender may run a group command.
+// /bz and /debz also accept the group owner and admins; every other command
+// remains restricted to the bot owner.
+func (a *App) canHandleGroupCommand(p *onebot.Parsed, name string) bool {
+	if p.SenderID == a.cfg.OwnerQQ {
+		return true
+	}
+	if isQuietCommand(name) {
+		return isGroupModerator(p.SenderRole)
+	}
+	return false
+}
+
+func isQuietCommand(name string) bool {
+	return name == "bz" || name == "debz"
+}
+
+func isGroupModerator(role string) bool {
+	return role == model.GroupRoleOwner || role == model.GroupRoleAdmin
+}
+
+// parseMuteDuration accepts "30m", "1h30m" or an integer number of seconds.
+// An empty argument defaults to 30 minutes.
+func parseMuteDuration(raw string) (time.Duration, error) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" {
+		return 30 * time.Minute, nil
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0, fmt.Errorf("duration must be positive")
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration")
+	}
+	return d, nil
+}
+
+func formatMuteDuration(d time.Duration) string {
+	d = d.Round(time.Second)
+	if d <= 0 {
+		return "0秒"
+	}
+	var b strings.Builder
+	if hours := int(d / time.Hour); hours > 0 {
+		fmt.Fprintf(&b, "%d小时", hours)
+		d -= time.Duration(hours) * time.Hour
+	}
+	if minutes := int(d / time.Minute); minutes > 0 {
+		fmt.Fprintf(&b, "%d分钟", minutes)
+		d -= time.Duration(minutes) * time.Minute
+	}
+	if seconds := int(d / time.Second); seconds > 0 {
+		fmt.Fprintf(&b, "%d秒", seconds)
+	}
+	return b.String()
+}
+
 func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session *model.Session, name, args string) bool {
 	switch name {
 	case "help":
@@ -505,6 +575,21 @@ func (a *App) handleGroupCommand(ctx context.Context, p *onebot.Parsed, session 
 			a.sendGroup(ctx, p.PeerID, "已进入临时失忆状态。当前上下文全新，发送 /lssy 恢复原来的上下文。")
 		} else {
 			a.sendGroup(ctx, p.PeerID, "已退出临时失忆状态，恢复之前的群聊上下文。")
+		}
+	case "bz":
+		d, err := parseMuteDuration(args)
+		if err != nil {
+			a.sendGroup(ctx, p.PeerID, "用法：/bz 30m（也可以写 1800 表示秒）；/debz 解除。")
+			break
+		}
+		a.reply.MuteGroup(p.PeerID, d)
+		a.sendGroup(ctx, p.PeerID,
+			fmt.Sprintf("好，接下来 %s内不主动说话；有人 @ 我仍会回复。", formatMuteDuration(d)))
+	case "debz":
+		if a.reply.UnmuteGroup(p.PeerID) {
+			a.sendGroup(ctx, p.PeerID, "已解除闭嘴状态，恢复主动回复。")
+		} else {
+			a.sendGroup(ctx, p.PeerID, "当前没有处于闭嘴状态。")
 		}
 	default:
 		a.sendGroup(ctx, p.PeerID, "指令不存在：/"+name)
@@ -658,12 +743,14 @@ func (a *App) Close() {
 	}
 }
 
-const groupHelp = `群聊命令（仅主人）：
-/clear  清空本群对话
-/lssy   切换临时失忆状态
-/sid    查看群号与会话 id
-/status 查看运行状态
-/help   显示本帮助`
+const groupHelp = `群聊命令（/bz、/debz 群主/管理员可用，其余仅主人）：
+/clear   清空本群对话
+/lssy    切换临时失忆状态
+/bz 30m  关闭主动回复（到时自动恢复；有人 @ 仍会回复）
+/debz    解除关闭主动回复
+/sid     查看群号与会话 id
+/status  查看运行状态
+/help    显示本帮助`
 
 const privateHelp = `私聊命令：
 /clear            清空私聊历史

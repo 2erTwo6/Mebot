@@ -222,7 +222,7 @@ func TestScenarioNoneReplyStaysEphemeral(t *testing.T) {
 	insert(100, "在吗")
 	submit(100)
 	body := readBody()
-	if !strings.Contains(body, "你刚刚在这个群里说过话") {
+	if !strings.Contains(body, "你最近发过言") {
 		t.Fatalf("scenario hint missing from request: %s", body)
 	}
 	if strings.Contains(body, `"role":"assistant"`) {
