@@ -18,6 +18,7 @@ type Parsed struct {
 	PeerID     int64
 	SenderID   int64
 	SenderName string
+	SenderRole string
 	GroupName  string
 	MessageID  int64
 	TimeMS     int64
@@ -66,6 +67,7 @@ func Parse(ev *Event) (*Parsed, error) {
 		p.PeerID = int64(ev.GroupID)
 		p.SenderID = int64(ev.UserID)
 		p.GroupName = ev.GroupName
+		p.SenderRole = model.NormalizeGroupRole(ev.Sender.Role)
 		p.SenderName = strings.TrimSpace(ev.Sender.Card)
 		if p.SenderName == "" {
 			p.SenderName = strings.TrimSpace(ev.Sender.Nickname)

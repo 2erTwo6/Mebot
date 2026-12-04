@@ -664,4 +664,100 @@ func TestGroupRecallMarksStoredMessage(t *testing.T) {
 	if err != nil || got == nil || got.RecalledAt == 0 {
 		t.Fatalf("message after recall = %#v, err=%v", got, err)
 	}
+	if got.RecallOperatorID != 42 || got.RecallOperatorName != "" {
+		t.Fatalf("self recall must record the operator QQ only: %#v", got)
+	}
+}
+
+func TestGroupRecallResolvesAdminIdentity(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg := &config.Config{Groups: config.GroupsConfig{Allow: []int64{123}}}
+	application := New(cfg, nil, st, nil, nil, nil, nil)
+	called := make(chan struct{}, 1)
+	application.getGroupMemberInfo = func(ctx context.Context, groupID, userID int64) (*onebot.GroupMemberInfo, error) {
+		if groupID != 123 || userID != 77 {
+			t.Errorf("lookup group=%d user=%d", groupID, userID)
+		}
+		called <- struct{}{}
+		return &onebot.GroupMemberInfo{Nickname: "管理员甲", Card: "甲", Role: model.GroupRoleAdmin}, nil
+	}
+
+	s, err := st.EnsureSession(ctx, model.ChatGroup, 123, "测试群")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := int64(778)
+	sender := int64(42)
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderID: &sender, SenderName: "a",
+		SenderRole: model.GroupRoleMember, PlatformMessageID: &pm,
+		Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	application.handleNotice(ctx, &onebot.Event{
+		PostType:   "notice",
+		NoticeType: "group_recall",
+		GroupID:    123,
+		UserID:     42,
+		OperatorID: 77,
+		MessageID:  778,
+	})
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("member lookup was not called")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, err := st.GetMessageByPlatformID(ctx, s.ID, pm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != nil && got.RecallOperatorName == "甲" {
+			if got.RecallOperatorID != 77 || got.RecallOperatorRole != model.GroupRoleAdmin {
+				t.Fatalf("recall operator = %#v", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recall operator not enriched: %#v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestFriendRecallMarksStoredMessage(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	cfg := &config.Config{OwnerQQ: 42}
+	application := New(cfg, nil, st, nil, nil, nil, nil)
+	s, err := st.EnsureSession(ctx, model.ChatPrivate, 42, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := int64(901)
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "owner",
+		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	application.handleNotice(ctx, &onebot.Event{
+		PostType:   "notice",
+		NoticeType: "friend_recall",
+		UserID:     42,
+		MessageID:  901,
+	})
+	got, err := st.GetMessageByPlatformID(ctx, s.ID, pm)
+	if err != nil || got == nil || got.RecalledAt == 0 || got.RecallOperatorID != 0 {
+		t.Fatalf("message after friend recall = %#v, err=%v", got, err)
+	}
 }

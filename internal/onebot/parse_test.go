@@ -43,6 +43,9 @@ func TestParseGroupEvent(t *testing.T) {
 	if p.SenderName != "小明同学" || p.GroupName != "测试群" || p.MessageID != -12345 {
 		t.Fatalf("metadata = %#v", p)
 	}
+	if p.SenderRole != model.GroupRoleMember {
+		t.Fatalf("sender role = %q", p.SenderRole)
+	}
 	if !p.HasAtSelf() {
 		t.Fatal("expected at-self")
 	}
@@ -65,6 +68,32 @@ func TestParseRejectsCQStringMessage(t *testing.T) {
 	var ev Event
 	if err := json.Unmarshal(raw, &ev); err == nil {
 		t.Fatal("expected array message requirement to reject a string")
+	}
+}
+
+func TestParseGroupSenderRole(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`"owner"`, model.GroupRoleOwner},
+		{`"admin"`, model.GroupRoleAdmin},
+		{`"member"`, model.GroupRoleMember},
+		{`"OWNER"`, model.GroupRoleOwner},
+		{`"strange"`, ""},
+	} {
+		raw := []byte(`{"post_type":"message","message_type":"group","group_id":1,"user_id":2,"message_id":3,"sender":{"user_id":2,"role":` + tc.raw + `},"message":[{"type":"text","data":{"text":"hi"}}]}`)
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		p, err := Parse(&ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.SenderRole != tc.want {
+			t.Fatalf("role %s = %q, want %q", tc.raw, p.SenderRole, tc.want)
+		}
 	}
 }
 

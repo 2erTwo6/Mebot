@@ -59,6 +59,15 @@ type Sender struct {
 	Role     string `json:"role"`
 }
 
+// GroupMemberInfo is the subset of get_group_member_info Mebot needs to
+// attribute a recall to a concrete group member.
+type GroupMemberInfo struct {
+	UserID   Int64  `json:"user_id"`
+	Nickname string `json:"nickname"`
+	Card     string `json:"card"`
+	Role     string `json:"role"`
+}
+
 // Event is the subset of OneBot events Mebot understands. Raw is the original
 // JSON, retained for debugging and future re-parsing.
 type Event struct {

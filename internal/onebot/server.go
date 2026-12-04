@@ -363,6 +363,29 @@ func (s *Server) GetMessage(ctx context.Context, messageID int64) (json.RawMessa
 	return s.Call(ctx, "get_msg", map[string]any{"message_id": messageID})
 }
 
+// GetGroupMemberInfo resolves a group member's display name and role. Recall
+// notices only carry the operator's QQ, so this fills in who actually operated
+// the recall. SnowLuma serves the cached record by default.
+func (s *Server) GetGroupMemberInfo(ctx context.Context, groupID, userID int64) (*GroupMemberInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	data, err := s.Call(ctx, "get_group_member_info", map[string]any{
+		"group_id": groupID,
+		"user_id":  userID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var info GroupMemberInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		return nil, fmt.Errorf("decode group member info: %w", err)
+	}
+	return &info, nil
+}
+
 func parseMessageID(data json.RawMessage) (int64, error) {
 	var v struct {
 		MessageID Int64 `json:"message_id"`

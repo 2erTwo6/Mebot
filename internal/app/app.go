@@ -33,6 +33,10 @@ type App struct {
 
 	repeat  *repeatTracker
 	started time.Time
+	// getGroupMemberInfo resolves a recall operator's display name and role.
+	// It is nil when Mebot runs without a OneBot connection (tests) and when
+	// the member lookup is unavailable.
+	getGroupMemberInfo func(ctx context.Context, groupID, userID int64) (*onebot.GroupMemberInfo, error)
 }
 
 // New constructs the application after all subsystems have been created.
@@ -40,7 +44,7 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, ob *onebot.Serve
 	if log == nil {
 		log = slog.Default()
 	}
-	return &App{
+	a := &App{
 		cfg:     cfg,
 		log:     log.With("component", "app"),
 		store:   st,
@@ -51,6 +55,10 @@ func New(cfg *config.Config, log *slog.Logger, st *store.Store, ob *onebot.Serve
 		repeat:  newRepeatTracker(),
 		started: time.Now(),
 	}
+	if ob != nil {
+		a.getGroupMemberInfo = ob.GetGroupMemberInfo
+	}
+	return a
 }
 
 // Run processes events until ctx is cancelled.
@@ -107,24 +115,83 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 // handleNotice applies state-changing platform notices. Recalls are kept in
 // history and annotated rather than deleting the original message.
 func (a *App) handleNotice(ctx context.Context, ev *onebot.Event) {
-	if ev.NoticeType != "group_recall" {
-		return
+	switch ev.NoticeType {
+	case "group_recall":
+		a.handleGroupRecall(ctx, ev)
+	case "friend_recall":
+		a.handleFriendRecall(ctx, ev)
 	}
+}
+
+func (a *App) handleGroupRecall(ctx context.Context, ev *onebot.Event) {
 	groupID := int64(ev.GroupID)
 	messageID := int64(ev.MessageID)
 	if groupID == 0 || messageID == 0 || !a.cfg.GroupAllowed(groupID) {
 		return
 	}
 	sessionID := fmt.Sprintf("qq:group:%d", groupID)
-	marked, err := a.store.MarkMessageRecalled(ctx, sessionID, messageID)
+	operatorID := int64(ev.OperatorID)
+	authorID := int64(ev.UserID)
+	marked, err := a.store.MarkMessageRecalled(ctx, sessionID, messageID, operatorID)
 	if err != nil {
 		a.log.Error("mark recalled message", "group_id", groupID, "message_id", messageID, "err", err)
 		return
 	}
 	if marked {
 		a.log.Info("group message recalled", "group_id", groupID, "message_id", messageID,
-			"user_id", int64(ev.UserID), "operator_id", int64(ev.OperatorID))
+			"user_id", authorID, "operator_id", operatorID)
+		// A self-recall needs no lookup: the prompt can compare the operator
+		// with the sender. An admin/owner recall only carries a QQ, so resolve
+		// the display name and role out of band to keep the event loop free.
+		if operatorID != 0 && operatorID != authorID {
+			a.resolveRecallOperator(ctx, sessionID, messageID, groupID, operatorID)
+		}
 	}
+}
+
+func (a *App) handleFriendRecall(ctx context.Context, ev *onebot.Event) {
+	userID := int64(ev.UserID)
+	messageID := int64(ev.MessageID)
+	if userID == 0 || messageID == 0 || userID != a.cfg.OwnerQQ {
+		return
+	}
+	sessionID := fmt.Sprintf("qq:private:%d", userID)
+	marked, err := a.store.MarkMessageRecalled(ctx, sessionID, messageID, 0)
+	if err != nil {
+		a.log.Error("mark recalled private message", "user_id", userID, "message_id", messageID, "err", err)
+		return
+	}
+	if marked {
+		a.log.Info("private message recalled", "user_id", userID, "message_id", messageID)
+	}
+}
+
+// resolveRecallOperator fetches the operator's group card and role in a
+// goroutine: get_group_member_info is a network round trip and must not stall
+// the single OneBot event loop. The message is already marked recalled with the
+// operator QQ, so a prompt built before this completes still says who operated
+// it, just without the nickname.
+func (a *App) resolveRecallOperator(ctx context.Context, sessionID string, messageID, groupID, operatorID int64) {
+	if a.getGroupMemberInfo == nil {
+		return
+	}
+	go func() {
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		info, err := a.getGroupMemberInfo(callCtx, groupID, operatorID)
+		if err != nil {
+			a.log.Warn("resolve recall operator", "group_id", groupID, "operator_id", operatorID, "err", err)
+			return
+		}
+		name := strings.TrimSpace(info.Card)
+		if name == "" {
+			name = strings.TrimSpace(info.Nickname)
+		}
+		if err := a.store.SetMessageRecallOperator(callCtx, sessionID, messageID, operatorID,
+			name, model.NormalizeGroupRole(info.Role)); err != nil {
+			a.log.Warn("store recall operator", "group_id", groupID, "operator_id", operatorID, "err", err)
+		}
+	}()
 }
 
 func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
@@ -203,6 +270,7 @@ func amnesiaUserMessage(p *onebot.Parsed, session *model.Session) model.Message 
 		Role:              "user",
 		SenderID:          &senderID,
 		SenderName:        p.SenderName,
+		SenderRole:        p.SenderRole,
 		Parts:             append([]model.Part(nil), p.Parts...),
 		PlatformMessageID: platformID,
 		EventTime:         p.TimeMS,
@@ -354,6 +422,7 @@ func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *mode
 		Role:              "user",
 		SenderID:          &senderID,
 		SenderName:        p.SenderName,
+		SenderRole:        p.SenderRole,
 		Parts:             append([]model.Part(nil), p.Parts...),
 		PlatformMessageID: platformID,
 		EventTime:         p.TimeMS,

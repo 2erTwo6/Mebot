@@ -118,3 +118,57 @@ func TestActionEcho(t *testing.T) {
 		t.Fatal("action did not return")
 	}
 }
+
+func TestGetGroupMemberInfo(t *testing.T) {
+	s := testServer()
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	defer s.Close()
+	c := dial(t, ts, "secret")
+	defer c.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	type result struct {
+		info *GroupMemberInfo
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		info, err := s.GetGroupMemberInfo(context.Background(), 123, 77)
+		ch <- result{info, err}
+	}()
+	_, data, err := c.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Action string         `json:"action"`
+		Params map[string]any `json:"params"`
+		Echo   string         `json:"echo"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Action != "get_group_member_info" || req.Params["group_id"] != float64(123) ||
+		req.Params["user_id"] != float64(77) {
+		t.Fatalf("action = %#v", req)
+	}
+	resp, _ := json.Marshal(map[string]any{
+		"status": "ok", "retcode": 0, "echo": req.Echo,
+		"data": map[string]any{"user_id": 77, "nickname": "管理员甲", "card": "甲", "role": "admin"},
+	})
+	if err := c.WriteMessage(websocket.TextMessage, resp); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-ch:
+		if r.err != nil || r.info == nil || r.info.Card != "甲" || r.info.Role != "admin" {
+			t.Fatalf("result = %#v, err=%v", r.info, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("action did not return")
+	}
+}

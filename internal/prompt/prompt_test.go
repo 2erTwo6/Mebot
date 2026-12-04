@@ -484,6 +484,66 @@ func TestBuildGroupMarksRecalledMessages(t *testing.T) {
 	}
 }
 
+func TestBuildGroupShowsSenderRole(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明", SenderRole: model.GroupRoleOwner,
+			Parts: []model.Part{{Type: model.PartText, Text: "我是群主"}}},
+		{ID: 2, Role: "user", SenderID: strPtr(43), SenderName: "小红", SenderRole: model.GroupRoleAdmin,
+			Parts: []model.Part{{Type: model.PartText, Text: "我是管理员"}}},
+		{ID: 3, Role: "user", SenderID: strPtr(44), SenderName: "小刚", SenderRole: model.GroupRoleMember,
+			Parts: []model.Part{{Type: model.PartText, Text: "我是群友"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if got := messageText(out[1]); !strings.Contains(got, "[QQ:42|小明|群主]") {
+		t.Fatalf("owner metadata = %q", got)
+	}
+	if got := messageText(out[2]); !strings.Contains(got, "[QQ:43|小红|管理员]") {
+		t.Fatalf("admin metadata = %q", got)
+	}
+	if got := messageText(out[3]); !strings.Contains(got, "[QQ:44|小刚|群成员]") {
+		t.Fatalf("member metadata = %q", got)
+	}
+}
+
+func TestBuildGroupAttributesRecallOperator(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明", RecalledAt: 1,
+			RecallOperatorID: 77, RecallOperatorName: "甲", RecallOperatorRole: model.GroupRoleAdmin,
+			Parts: []model.Part{{Type: model.PartText, Text: "被管理员撤回"}}},
+		{ID: 2, Role: "user", SenderID: strPtr(42), SenderName: "小明", RecalledAt: 1,
+			RecallOperatorID: 42,
+			Parts:            []model.Part{{Type: model.PartText, Text: "自己撤回"}}},
+		{ID: 3, Role: "user", SenderID: strPtr(42), SenderName: "小明", RecalledAt: 1,
+			RecallOperatorID: 88,
+			Parts:            []model.Part{{Type: model.PartText, Text: "身份未知"}}},
+		{ID: 4, Role: "user", SenderID: strPtr(42), SenderName: "小明", RecalledAt: 1,
+			RecallOperatorID: 99, RecallOperatorName: "群主乙", RecallOperatorRole: model.GroupRoleOwner,
+			Parts: []model.Part{{Type: model.PartText, Text: "被群主撤回"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	cases := []string{
+		"[已撤回（操作者：管理员 甲(QQ:77)）] ",
+		"[已撤回（发送者本人操作）] ",
+		"[已撤回（操作者：QQ:88）] ",
+		"[已撤回（操作者：群主 群主乙(QQ:99)）] ",
+	}
+	for i, want := range cases {
+		got := messageText(out[i+1])
+		if !strings.HasPrefix(got, want) {
+			t.Fatalf("message %d prefix = %q, want %q", i+1, got, want)
+		}
+	}
+}
+
+func TestBuildPrivateMarksRecalledMessages(t *testing.T) {
+	out := BuildPrivate("sys", []model.Message{
+		{Role: "user", RecalledAt: 1, Parts: []model.Part{{Type: model.PartText, Text: "撤回的话"}}},
+	}, nil, false)
+	if got := messageText(out[1]); !strings.HasPrefix(got, "[已撤回] ") || !strings.Contains(got, "撤回的话") {
+		t.Fatalf("private recalled message = %q", got)
+	}
+}
+
 func TestBuildGroupIncludesRollingSummary(t *testing.T) {
 	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
 		Parts: []model.Part{{Type: model.PartText, Text: "新消息"}}}}

@@ -17,6 +17,24 @@ const (
 	ChatPrivate ChatKind = "private"
 )
 
+// Group roles as reported by OneBot sender and member objects.
+const (
+	GroupRoleOwner  = "owner"
+	GroupRoleAdmin  = "admin"
+	GroupRoleMember = "member"
+)
+
+// NormalizeGroupRole keeps only the roles OneBot v11 defines, so unexpected
+// protocol values never leak into prompts or storage.
+func NormalizeGroupRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case GroupRoleOwner, GroupRoleAdmin, GroupRoleMember:
+		return strings.ToLower(strings.TrimSpace(role))
+	default:
+		return ""
+	}
+}
+
 // Session is one QQ chat window. A group session is exactly one group; the
 // private session is the owner's single chat history. There is no separate
 // conversation layer any more.
@@ -79,11 +97,14 @@ const (
 
 // Message is a persisted chat message.
 type Message struct {
-	ID                int64
-	SessionID         string
-	Role              string // "user" or "assistant"
-	SenderID          *int64
-	SenderName        string
+	ID         int64
+	SessionID  string
+	Role       string // "user" or "assistant"
+	SenderID   *int64
+	SenderName string
+	// SenderRole is the platform-reported group role at send time: "owner",
+	// "admin" or "member". It stays empty for private messages and old rows.
+	SenderRole        string
 	Parts             []Part
 	PlatformMessageID *int64
 	EventTime         int64
@@ -92,6 +113,14 @@ type Message struct {
 	// RecalledAt is the Unix-millisecond time when the platform reported this
 	// message as recalled. It stays part of history but is marked in prompts.
 	RecalledAt int64
+	// RecallOperatorID is the QQ that performed the recall, when the platform
+	// reports one. Zero means unknown or a self-recall without operator data.
+	RecallOperatorID int64
+	// RecallOperatorName and RecallOperatorRole are filled in asynchronously
+	// from get_group_member_info for group recalls. They stay empty for private
+	// recalls, whose notices never identify an operator.
+	RecallOperatorName string
+	RecallOperatorRole string
 	// Reasoning is the assistant turn's chain of thought. It is persisted for
 	// private chat only and echoed back to reasoning models on later requests.
 	Reasoning string

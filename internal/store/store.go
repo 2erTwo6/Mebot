@@ -299,17 +299,19 @@ func (s *Store) MaxMessageID(ctx context.Context, sessionID string) (int64, erro
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace, recalled_at`
+const messageColumns = `id, session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace, recalled_at, recall_operator_id, recall_operator_name, recall_operator_role`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
-		v          model.Message
-		senderID   sql.NullInt64
-		platformID sql.NullInt64
-		content    string
+		v                model.Message
+		senderID         sql.NullInt64
+		platformID       sql.NullInt64
+		recallOperatorID sql.NullInt64
+		content          string
 	)
-	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName,
-		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace, &v.RecalledAt)
+	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName, &v.SenderRole,
+		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace, &v.RecalledAt,
+		&recallOperatorID, &v.RecallOperatorName, &v.RecallOperatorRole)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -323,6 +325,9 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	if platformID.Valid {
 		id := platformID.Int64
 		v.PlatformMessageID = &id
+	}
+	if recallOperatorID.Valid {
+		v.RecallOperatorID = recallOperatorID.Int64
 	}
 	if err := json.Unmarshal([]byte(content), &v.Parts); err != nil {
 		return nil, fmt.Errorf("decode message %d parts: %w", v.ID, err)
@@ -354,15 +359,15 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	var res sql.Result
 	if msg.PlatformMessageID != nil {
 		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			(session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderRole,
 			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	} else {
 		res, err = tx.ExecContext(ctx, `INSERT INTO messages
-			(session_id, role, sender_id, sender_name, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
-			VALUES(?,?,?,?,?,NULL,?,?,?,?,?)`,
-			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName,
+			(session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,?,NULL,?,?,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderRole,
 			string(content), msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	}
 	if err != nil {
@@ -425,19 +430,36 @@ func (s *Store) SetMessageContextTrace(ctx context.Context, messageID int64, tra
 	return err
 }
 
-// MarkMessageRecalled marks the platform message as recalled. The original
-// content is retained so the conversation keeps its history, while prompts
-// can annotate it as no longer available.
-func (s *Store) MarkMessageRecalled(ctx context.Context, sessionID string, platformMessageID int64) (bool, error) {
+// MarkMessageRecalled marks the platform message as recalled and records the
+// QQ that operated the recall (0 when the platform did not report one). The
+// original content is retained so the conversation keeps its history, while
+// prompts can annotate it as no longer available.
+func (s *Store) MarkMessageRecalled(ctx context.Context, sessionID string, platformMessageID, operatorID int64) (bool, error) {
+	var operator any
+	if operatorID != 0 {
+		operator = operatorID
+	}
 	res, err := s.db.ExecContext(ctx, `UPDATE messages
-		SET recalled_at = ?
+		SET recalled_at = ?, recall_operator_id = ?
 		WHERE session_id = ? AND platform_message_id = ? AND recalled_at = 0`,
-		NowMS(), sessionID, platformMessageID)
+		NowMS(), operator, sessionID, platformMessageID)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// SetMessageRecallOperator fills in the resolved name and role of the QQ that
+// operated a recall. Group recall events only carry an operator QQ, so the app
+// resolves the human-readable identity asynchronously via get_group_member_info
+// and writes it here; a later prompt always falls back to the QQ when empty.
+func (s *Store) SetMessageRecallOperator(ctx context.Context, sessionID string, platformMessageID, operatorID int64, name, role string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE messages
+		SET recall_operator_name = ?, recall_operator_role = ?
+		WHERE session_id = ? AND platform_message_id = ? AND recall_operator_id = ?`,
+		strings.TrimSpace(name), strings.TrimSpace(role), sessionID, platformMessageID, operatorID)
+	return err
 }
 
 func (s *Store) GetMessage(ctx context.Context, id int64) (*model.Message, error) {

@@ -277,12 +277,14 @@ func TestMarkMessageRecalled(t *testing.T) {
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 9, "g")
 	pm := int64(101)
-	msg := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
-		PlatformMessageID: &pm, Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
+	sender := int64(42)
+	msg := &model.Message{SessionID: s.ID, Role: "user", SenderID: &sender, SenderName: "a",
+		SenderRole: model.GroupRoleOwner, PlatformMessageID: &pm,
+		Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
 	if _, _, err := st.InsertMessageWithImages(ctx, msg, nil); err != nil {
 		t.Fatal(err)
 	}
-	marked, err := st.MarkMessageRecalled(ctx, s.ID, pm)
+	marked, err := st.MarkMessageRecalled(ctx, s.ID, pm, 7)
 	if err != nil || !marked {
 		t.Fatalf("first mark: marked=%v err=%v", marked, err)
 	}
@@ -290,9 +292,22 @@ func TestMarkMessageRecalled(t *testing.T) {
 	if err != nil || got == nil || got.RecalledAt == 0 {
 		t.Fatalf("message after recall = %#v, err=%v", got, err)
 	}
-	marked, err = st.MarkMessageRecalled(ctx, s.ID, pm)
+	if got.SenderRole != model.GroupRoleOwner || got.RecallOperatorID != 7 {
+		t.Fatalf("sender/recall fields = %#v", got)
+	}
+	if err := st.SetMessageRecallOperator(ctx, s.ID, pm, 7, "管理员甲", model.GroupRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = st.GetMessageByPlatformID(ctx, s.ID, pm); got.RecallOperatorName != "管理员甲" ||
+		got.RecallOperatorRole != model.GroupRoleAdmin {
+		t.Fatalf("recall operator = %#v", got)
+	}
+	marked, err = st.MarkMessageRecalled(ctx, s.ID, pm, 8)
 	if err != nil || marked {
 		t.Fatalf("second mark: marked=%v err=%v", marked, err)
+	}
+	if got, _ = st.GetMessageByPlatformID(ctx, s.ID, pm); got.RecallOperatorID != 7 {
+		t.Fatalf("second mark overwrote operator: %#v", got)
 	}
 }
 
@@ -341,6 +356,8 @@ func TestMigration008RebuildsTasksAndMapsRevoked(t *testing.T) {
 	stmts := []string{
 		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`,
 		`CREATE TABLE sessions (id TEXT PRIMARY KEY)`,
+		// Later migrations (010) ALTER messages, which exists at real version 7.
+		`CREATE TABLE messages (id INTEGER PRIMARY KEY)`,
 		`INSERT INTO sessions(id) VALUES('qq:private:42')`,
 		`CREATE TABLE tasks (
 			id TEXT PRIMARY KEY,
