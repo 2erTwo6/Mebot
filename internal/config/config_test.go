@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,29 @@ func TestProactiveConfigOverridesAndValidation(t *testing.T) {
 	badWindow := strings.Replace(override, "window: 45s", "window: -1s", 1)
 	if _, err := Parse([]byte(badWindow), t.TempDir()); err == nil {
 		t.Fatal("expected scenario window error")
+	}
+}
+
+func TestExampleConfigPresetsOwnerPersona(t *testing.T) {
+	for _, name := range []string{"LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "ONEBOT_TOKEN", "TAVILY_API_KEY"} {
+		t.Setenv(name, "x")
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "mebot.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Parse(raw, t.TempDir())
+	if err != nil {
+		t.Fatalf("mebot.example.yaml must parse: %v", err)
+	}
+	want := fmt.Sprintf("你的主人是 QQ %d", cfg.OwnerQQ)
+	if !strings.Contains(cfg.Persona, want) {
+		t.Fatalf("example persona should preset the owner line %q, got %q", want, cfg.Persona)
+	}
+	for _, rule := range []string{"1-3 句", "只依据上下文回答", "不要冒充其他群成员", "Markdown 代码块", "回复用中文"} {
+		if !strings.Contains(cfg.Persona, rule) {
+			t.Fatalf("example persona should preset the reply style rule %q, got %q", rule, cfg.Persona)
+		}
 	}
 }
 

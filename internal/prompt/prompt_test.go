@@ -123,6 +123,22 @@ func TestBuildGroupPersona(t *testing.T) {
 	}
 }
 
+func TestBuildGroupSystemKeepsOnlyFrameworkRules(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "hi"}}}}
+	system, _ := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})[0].Content.(string)
+	for _, persona := range []string{"1-3 句", "只依据上下文回答", "不要冒充其他群成员", "Markdown 代码块"} {
+		if strings.Contains(system, persona) {
+			t.Fatalf("persona rule %q must come from persona, not the system prompt: %q", persona, system)
+		}
+	}
+	for _, framework := range []string{"<NONE>", "@QQ号", "[引用:消息ID]", "群禁言"} {
+		if !strings.Contains(system, framework) {
+			t.Fatalf("framework rule %q missing from system prompt: %q", framework, system)
+		}
+	}
+}
+
 func TestBuildPrivateRendersFilePath(t *testing.T) {
 	msgs := []model.Message{{
 		Role: "user",
