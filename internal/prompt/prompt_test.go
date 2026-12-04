@@ -82,7 +82,7 @@ func TestBuildGroupProactiveHintsUseSeparateUserTurns(t *testing.T) {
 	if len(scenario) != len(base)+1 {
 		t.Fatalf("scenario messages = %d, want %d", len(scenario), len(base)+1)
 	}
-	if text := messageText(scenario[len(scenario)-1]); !strings.Contains(text, "默认输出 <NONE>") || !strings.Contains(text, "最多一句") {
+	if text := messageText(scenario[len(scenario)-1]); !strings.Contains(text, "判断") || !strings.Contains(text, "<NONE>") {
 		t.Fatalf("scenario hint = %q", text)
 	}
 }
