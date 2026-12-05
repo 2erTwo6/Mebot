@@ -93,10 +93,11 @@ export LLM_MODEL='your-chat-model'
 
 模型要求：
 
+- `llm.default` 是默认模型连接：任何角色留空的 `base_url`/`api_key`/`model`/`extra_headers` 都会回退到这里。只用一个模型时，只填 `llm.default` 即可，其余角色留空。
 - `llm.group` 走 OpenAI-compatible `/chat/completions`；群聊模型不看原图，只使用图片转述文本或占位符。
 - 私有 worker 需要支持 tool calling 的模型；frontdesk 也建议用支持 tool calling 的模型。
 - 启用 `web_search` 后，群聊模型也需要支持 tool calling；群聊会最多进行 4 轮工具调用，然后强制直接回答。
-- `image.caption.enabled: true` 只影响群聊图片；私聊固定不转述。开启群聊转述时还必须配置 `llm.vlm`，否则启动会报错。
+- `image.caption.enabled: true` 只影响群聊图片；私聊固定不转述。开启群聊转述时还必须配置 `llm.vlm`（其留空的连接字段会回退 `llm.default`，但默认聊天模型通常不支持视觉，建议显式填写视觉模型），否则启动会报错。
 
 ### 3. 接入 SnowLuma
 
@@ -358,10 +359,11 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
 | `groups.proactive` | 主动回复（默认开启）：`probability` 概率阈值（百分比，默认 0.005）与开关；`scenario` 发言后接话窗口（默认 3m）与开关 |
+| `llm.default` | 默认模型连接；各角色留空的 `base_url`/`api_key`/`model`/`extra_headers` 都回退到这里 |
 | `llm.group` | 群聊模型；`context_budget` 为群聊输入 token 预算，默认 512K，0 表示关闭 |
-| `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要 |
+| `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要；连接字段留空时回退 `llm.default` |
 | `image.caption` | 群聊图片 VLM 转述；私聊固定关闭 |
-| `llm.private.*` | frontdesk / worker 模型；缺省继承 `llm.group` 的 base_url/api_key |
+| `llm.private.*` | frontdesk / worker 模型；缺省先继承 `llm.group`，再回退 `llm.default` |
 | `image.dedup` | pHash/dHash 阈值与候选窗口 |
 | `web_search.*` | Tavily 联网搜索；`enabled` 打开后 worker 和群聊获得 `web_search` / `web_extract` |
 | `agent.*` | worker 并发（5）、工具循环轮数（默认不限）、超时、工作区、outbox、交付/接收文件大小上限与 worker 追加提示词 `append_prompt`（只放额外要求，默认空） |

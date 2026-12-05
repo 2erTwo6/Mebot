@@ -132,9 +132,23 @@ type ScenarioConfig struct {
 
 // LLMConfig holds the models used for each role.
 type LLMConfig struct {
-	Group   Endpoint   `yaml:"group"`
-	VLM     Endpoint   `yaml:"vlm"`
-	Private PrivateLLM `yaml:"private"`
+	// Default is the fallback model connection. Any blank connection field on
+	// the roles below is filled from here; explicit role values still win.
+	Default DefaultModel `yaml:"default"`
+	Group   Endpoint     `yaml:"group"`
+	VLM     Endpoint     `yaml:"vlm"`
+	Private PrivateLLM   `yaml:"private"`
+}
+
+// DefaultModel is the shared connection profile used to fill blank endpoint
+// fields. It deliberately carries only connection identity: timeout,
+// supports_vision and context_budget describe how a role is used, so they stay
+// per-role instead of being inherited.
+type DefaultModel struct {
+	BaseURL      string            `yaml:"base_url"`
+	APIKey       string            `yaml:"api_key"`
+	Model        string            `yaml:"model"`
+	ExtraHeaders map[string]string `yaml:"extra_headers"`
 }
 
 // PrivateLLM separates the user-facing orchestrator from workers.
@@ -313,7 +327,10 @@ func Parse(raw []byte, dir string) (*Config, error) {
 	if !filepath.IsAbs(cfg.Agent.Outbox) {
 		cfg.Agent.Outbox = filepath.Join(dir, cfg.Agent.Outbox)
 	}
-	// Private endpoints inherit the group endpoint when omitted.
+	// Blank endpoint fields fall back to the default model first, then private
+	// roles inherit the (already filled) group endpoint.
+	inheritDefault(&cfg.LLM.Group, cfg.LLM.Default)
+	inheritDefault(&cfg.LLM.VLM, cfg.LLM.Default)
 	inheritEndpoint(&cfg.LLM.Private.Orchestrator, cfg.LLM.Group)
 	inheritEndpoint(&cfg.LLM.Private.Worker, cfg.LLM.Group)
 	if err := cfg.Validate(); err != nil {
@@ -356,6 +373,21 @@ func inheritEndpoint(dst *Endpoint, src Endpoint) {
 	}
 	if dst.Timeout == 0 {
 		dst.Timeout = src.Timeout
+	}
+	if dst.ExtraHeaders == nil {
+		dst.ExtraHeaders = src.ExtraHeaders
+	}
+}
+
+func inheritDefault(dst *Endpoint, src DefaultModel) {
+	if dst.BaseURL == "" {
+		dst.BaseURL = src.BaseURL
+	}
+	if dst.APIKey == "" {
+		dst.APIKey = src.APIKey
+	}
+	if dst.Model == "" {
+		dst.Model = src.Model
 	}
 	if dst.ExtraHeaders == nil {
 		dst.ExtraHeaders = src.ExtraHeaders
@@ -469,8 +501,11 @@ func (c *Config) Validate() error {
 	if c.OneBot.ReadLimit <= 0 {
 		c.OneBot.ReadLimit = 32 << 20
 	}
-	if c.LLM.Group.BaseURL == "" || c.LLM.Group.Model == "" {
-		return fmt.Errorf("llm.group.base_url and llm.group.model are required")
+	if c.LLM.Group.BaseURL == "" {
+		return fmt.Errorf("llm.group.base_url is required (set it explicitly or via llm.default.base_url)")
+	}
+	if c.LLM.Group.Model == "" {
+		return fmt.Errorf("llm.group.model is required (set it explicitly or via llm.default.model)")
 	}
 	if c.LLM.Group.ContextBudget < 0 {
 		return fmt.Errorf("llm.group.context_budget must not be negative")
@@ -482,8 +517,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("llm.private.worker (base_url/model) is required")
 	}
 	if c.Image.Caption.Enabled {
-		if c.LLM.VLM.BaseURL == "" || c.LLM.VLM.Model == "" {
-			return fmt.Errorf("llm.vlm.base_url and llm.vlm.model are required when group image captioning (image.caption.enabled) is true")
+		if c.LLM.VLM.BaseURL == "" {
+			return fmt.Errorf("llm.vlm.base_url is required when group image captioning (image.caption.enabled) is true (set it explicitly or via llm.default.base_url)")
+		}
+		if c.LLM.VLM.Model == "" {
+			return fmt.Errorf("llm.vlm.model is required when group image captioning (image.caption.enabled) is true (set it explicitly or via llm.default.model)")
 		}
 	}
 	if c.Groups.Reply.Cooldown < 0 {

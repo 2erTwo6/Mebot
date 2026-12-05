@@ -58,16 +58,22 @@ groups:
       window: 3m
 
 llm:
-  # 群聊模型只看图片转述文本，不接收原图。
-  group:
+  # 默认模型：下面任何一处留空的 base_url / api_key / model / extra_headers
+  # 都会回退到这里。只用一个模型时，把这里填好，其余位置留空即可。
+  default:
     base_url: "${LLM_BASE_URL}"
     api_key: "${LLM_API_KEY}"
     model: "${LLM_MODEL}"
+
+  # 群聊模型只看图片转述文本，不接收原图。
+  group:
     context_budget: 524288  # 默认 512K token；输入 token 超过此值时压缩最早的 1/4 群聊消息；0 = 关闭
     timeout: 120s
 
   # 图片转述只用于群聊（含 QQ 表情包）；私聊固定不转述，直接把原图交给支持视觉的前台模型。
-  # 要启用群聊转述：设置 image.caption.enabled: true，并补上下面这段：
+  # 要启用群聊转述：设置 image.caption.enabled: true，并补上下面这段。
+  # vlm 留空的连接字段会回退到 llm.default，但默认聊天模型通常不支持视觉，
+  # 建议像下面这样显式填写视觉模型：
   # vlm:
   #   base_url: "https://your-vlm-endpoint/v1"
   #   api_key: "sk-..."
@@ -75,13 +81,11 @@ llm:
   #   timeout: 180s
 
   private:
-    # 不写 base_url/api_key 时继承 llm.group；这里只换模型。
+    # 不写 base_url/api_key/model 时先继承 llm.group，再回退 llm.default。
     orchestrator:
-      model: "${LLM_MODEL}"
       supports_vision: true   # 前台直接看原图；模型不支持视觉时设为 false
       timeout: 300s     # 前台单次 LLM 请求上限
     worker:
-      model: "${LLM_MODEL}"
       timeout: none     # 后台 LLM 请求不设超时
 
 image:

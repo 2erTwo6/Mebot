@@ -200,6 +200,128 @@ agent:
 	}
 }
 
+func TestDefaultModelFillsBlankEndpoints(t *testing.T) {
+	raw := `
+owner_qq: 1
+onebot:
+  access_token: tok
+llm:
+  default:
+    base_url: https://default.example/v1
+    api_key: default-key
+    model: default-model
+    extra_headers:
+      X-Tenant: acme
+  private:
+    orchestrator:
+      supports_vision: true
+image:
+  caption:
+    enabled: true
+agent:
+  workspace: ./ws
+`
+	cfg, err := Parse([]byte(raw), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints := map[string]Endpoint{
+		"group":        cfg.LLM.Group,
+		"vlm":          cfg.LLM.VLM,
+		"orchestrator": cfg.LLM.Private.Orchestrator,
+		"worker":       cfg.LLM.Private.Worker,
+	}
+	for name, ep := range endpoints {
+		if ep.BaseURL != "https://default.example/v1" || ep.APIKey != "default-key" || ep.Model != "default-model" {
+			t.Fatalf("%s did not inherit the default model: %#v", name, ep)
+		}
+		if ep.ExtraHeaders["X-Tenant"] != "acme" {
+			t.Fatalf("%s did not inherit default extra_headers: %#v", name, ep.ExtraHeaders)
+		}
+	}
+	// The default model carries connection identity only; role behavior stays
+	// with each role.
+	if cfg.LLM.Group.Timeout.D() != 120*time.Second {
+		t.Fatalf("group timeout = %v, want role default", cfg.LLM.Group.Timeout.D())
+	}
+	if cfg.LLM.Private.Worker.Timeout.D() >= 0 {
+		t.Fatalf("worker timeout = %v, want role default (no timeout)", cfg.LLM.Private.Worker.Timeout.D())
+	}
+	if !cfg.LLM.Private.Orchestrator.SupportsVision {
+		t.Fatal("orchestrator supports_vision should stay per-role")
+	}
+}
+
+func TestExplicitEndpointsOverrideDefaultModel(t *testing.T) {
+	raw := `
+owner_qq: 1
+onebot:
+  access_token: tok
+llm:
+  default:
+    base_url: https://default.example/v1
+    api_key: default-key
+    model: default-model
+  group:
+    base_url: https://group.example/v1
+    model: group-model
+  vlm:
+    model: vision-model
+  private:
+    orchestrator:
+      model: orch-model
+    worker:
+      model: worker-model
+image:
+  caption:
+    enabled: false
+agent:
+  workspace: ./ws
+`
+	cfg, err := Parse([]byte(raw), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Group.BaseURL != "https://group.example/v1" ||
+		cfg.LLM.Group.APIKey != "default-key" ||
+		cfg.LLM.Group.Model != "group-model" {
+		t.Fatalf("group = %#v", cfg.LLM.Group)
+	}
+	if cfg.LLM.VLM.BaseURL != "https://default.example/v1" || cfg.LLM.VLM.Model != "vision-model" {
+		t.Fatalf("vlm = %#v", cfg.LLM.VLM)
+	}
+	// Private roles inherit the explicit group endpoint before the default.
+	if cfg.LLM.Private.Orchestrator.BaseURL != "https://group.example/v1" ||
+		cfg.LLM.Private.Orchestrator.APIKey != "default-key" ||
+		cfg.LLM.Private.Orchestrator.Model != "orch-model" {
+		t.Fatalf("orchestrator = %#v", cfg.LLM.Private.Orchestrator)
+	}
+	if cfg.LLM.Private.Worker.BaseURL != "https://group.example/v1" ||
+		cfg.LLM.Private.Worker.Model != "worker-model" {
+		t.Fatalf("worker = %#v", cfg.LLM.Private.Worker)
+	}
+}
+
+func TestBlankEndpointStillRequiresCompleteDefaultModel(t *testing.T) {
+	raw := `
+owner_qq: 1
+onebot:
+  access_token: tok
+llm:
+  default:
+    model: default-model
+image:
+  caption:
+    enabled: false
+agent:
+  workspace: ./ws
+`
+	if _, err := Parse([]byte(raw), t.TempDir()); err == nil ||
+		!strings.Contains(err.Error(), "llm.group.base_url") {
+		t.Fatalf("err = %v, want llm.group.base_url required error", err)
+	}
+}
+
 func TestWebSearchConfig(t *testing.T) {
 	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
 	t.Setenv("TEST_LLM_KEY", "key")
