@@ -95,17 +95,30 @@ func TestBuildProactiveJudgePrompt(t *testing.T) {
 			Parts: []model.Part{{Type: model.PartText, Text: "我觉得挺好"}}},
 		{ID: 3, Role: "user", SenderName: "",
 			Parts: []model.Part{{Type: model.PartNotice, Text: "[群禁言] 群主禁言了小明 10 分钟"}}},
+		{ID: 4, Role: "user", SenderID: strPtr(43), SenderName: "小红",
+			Parts: []model.Part{{Type: model.PartReply, MessageID: 900}, {Type: model.PartAt, QQ: 999}, {Type: model.PartText, Text: " 我也觉得"}}},
+		{ID: 5, Role: "user", SenderID: strPtr(44), SenderName: "小刚",
+			Parts: []model.Part{{Type: model.PartReply, MessageID: 901}, {Type: model.PartText, Text: " 同意"}}},
 	}
 	out := BuildProactiveJudge(msgs, JudgeOptions{
 		BotName: "Mebot", BotQQ: 999, Persona: "说话简洁，不说 emoji",
 		Criteria:  "0级：闭嘴\n1级：各说各的\n2级：接话\n3级：叫你出来",
 		GroupName: "测试群", GroupID: 123,
+		Quotes: map[int64]model.Message{
+			900: {ID: 900, Role: "assistant", SenderName: "Mebot",
+				Parts: []model.Part{{Type: model.PartText, Text: "我觉得挺好"}}},
+			901: {ID: 901, Role: "user", SenderID: strPtr(42), SenderName: "小明",
+				Parts: []model.Part{{Type: model.PartText, Text: "今天好热"}}},
+		},
 	})
 	if len(out) != 2 || out[0].Role != "system" || out[1].Role != "user" {
 		t.Fatalf("judge messages = %#v", out)
 	}
 	system, _ := out[0].Content.(string)
-	for _, want := range []string{"QQ 号 999", "Mebot", "说话简洁，不说 emoji", "3级：叫你出来", "测试群"} {
+	for _, want := range []string{
+		"QQ 号 999", "Mebot", "说话简洁，不说 emoji", "3级：叫你出来", "测试群",
+		"判断步骤", "最后一条以 [你] 开头", "更早有人回过 bot", "如果记录中没有 [你]",
+	} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("judge system prompt missing %q: %s", want, system)
 		}
@@ -115,7 +128,11 @@ func TestBuildProactiveJudgePrompt(t *testing.T) {
 		"[QQ:42|小明|管理员] 你觉得呢",
 		"[你|Mebot|QQ:999] 我觉得挺好",
 		"[群管理] [群禁言] 群主禁言了小明 10 分钟",
-		"最近 3 条群聊记录",
+		"[QQ:43|小红] [引用你: 我觉得挺好]@你 我也觉得",
+		"[QQ:44|小刚] [引用小明: 今天好热] 同意",
+		"最近 5 条群聊记录",
+		"最后一条 [你] 开头的消息是 bot 最近一次发言",
+		"如果记录中没有 [你]",
 	} {
 		if !strings.Contains(transcript, want) {
 			t.Fatalf("judge transcript missing %q: %s", want, transcript)

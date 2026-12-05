@@ -54,6 +54,11 @@ func (w *groupWorker) scenarioJudgeAllows(ctx context.Context, t *model.Trigger)
 	if len(messages) == 0 {
 		return true
 	}
+	quotes, err := w.loadJudgeQuotes(ctx, messages)
+	if err != nil {
+		e.log.Warn("load scenario judge quotes", "group_id", w.groupID, "err", err)
+		quotes = nil
+	}
 	w.mu.Lock()
 	groupName := w.groupName
 	w.mu.Unlock()
@@ -64,6 +69,7 @@ func (w *groupWorker) scenarioJudgeAllows(ctx context.Context, t *model.Trigger)
 		Criteria:  cfg.Criteria,
 		GroupName: groupName,
 		GroupID:   w.groupID,
+		Quotes:    quotes,
 	})
 	if len(req) == 0 {
 		return true
@@ -102,6 +108,27 @@ func (w *groupWorker) loadJudgeTranscript(ctx context.Context, limit int) ([]mod
 		return nil, err
 	}
 	return w.engine.store.ListMessagesUpTo(ctx, w.sessionID, maxID, limit)
+}
+
+// loadJudgeQuotes resolves the quoted message ids of the transcript. Without
+// this map the judge cannot tell "[引用]" to the bot apart from a reply to
+// another member, which is exactly the difference between 2 and 1.
+func (w *groupWorker) loadJudgeQuotes(ctx context.Context, messages []model.Message) (map[int64]model.Message, error) {
+	ids := make([]int64, 0, 4)
+	seen := make(map[int64]bool)
+	for _, m := range messages {
+		for _, p := range m.Parts {
+			if p.Type != model.PartReply || p.MessageID == 0 || seen[p.MessageID] {
+				continue
+			}
+			seen[p.MessageID] = true
+			ids = append(ids, p.MessageID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return w.engine.store.ListMessagesByPlatformIDs(ctx, w.sessionID, ids)
 }
 
 // parseJudgeRating extracts one 0-3 rating from the judge response. The prompt
