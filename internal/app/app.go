@@ -228,6 +228,20 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 			return
 		}
 	}
+	// "@bot 闭嘴" is a member-level quiet request: any member may send it, so it
+	// bypasses the privileged command gate and reuses /bz. The request is kept
+	// in history so the model later knows why it went quiet.
+	if isShutUpRequest(p) {
+		if a.reply.AmnesiaActive(session.ID) {
+			a.reply.AppendAmnesiaMessage(session.ID, amnesiaUserMessage(p, session))
+		} else if _, _, err := a.ingestMessage(ctx, p, session); err != nil {
+			a.log.Error("ingest shut up request", "group_id", p.PeerID, "err", err)
+		}
+		a.log.Info("group asked the bot to shut up", "group_id", p.PeerID,
+			"sender_id", p.SenderID, "sender_role", p.SenderRole)
+		a.handleGroupCommand(ctx, p, session, "bz", "")
+		return
+	}
 	a.observeGroupRepeat(ctx, p, session)
 	wake := reply.StripWakePrefix(p, a.cfg.Groups.Triggers.WakePrefix)
 	if a.reply.AmnesiaActive(session.ID) {
@@ -245,6 +259,15 @@ func (a *App) handleGroup(ctx context.Context, p *onebot.Parsed) {
 		return
 	}
 	a.submitGroupTrigger(ctx, p, session, wake)
+}
+
+// shutUpKeyword quietens the bot for the default mute duration when a member
+// mentions it and asks it to stop talking. Matching is intentionally literal:
+// any message that mentions the bot and contains this word counts.
+const shutUpKeyword = "闭嘴"
+
+func isShutUpRequest(p *onebot.Parsed) bool {
+	return p != nil && p.HasAtSelf() && strings.Contains(p.Text, shutUpKeyword)
 }
 
 func (a *App) submitGroupTrigger(ctx context.Context, p *onebot.Parsed, session *model.Session, wake bool) {
@@ -757,7 +780,9 @@ const groupHelp = `群聊命令（/bz、/debz 群主/管理员可用，其余仅
 /debz    解除关闭主动回复
 /sid     查看群号与会话 id
 /status  查看运行状态
-/help    显示本帮助`
+/help    显示本帮助
+
+任何成员在消息里 @ 我 并带上“闭嘴”，等同于 /bz 30m`
 
 const privateHelp = `私聊命令：
 /clear            清空私聊历史

@@ -154,7 +154,7 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 
 const probabilityHint = "[系统提示：当前这条群消息没有点名叫你，但你可以主动加入聊天。请根据当前聊天情景接一句话；必须发言，不能输出 <NONE> 回避，也不要解释这条提示。]"
 
-const scenarioHint = "[系统提示：你刚刚在这个群里说过话。请根据上下文判断现在是否要接着发言：需要发言就接一句；不需要发言就只输出 <NONE>，不要输出任何其他内容。]"
+const scenarioHint = "[系统提示：你刚刚在这个群里说过话。你每次不想发言时输出的 <NONE> 也会留在上下文里，作为你自己的历史记录。请重新判断这一轮是否需要接话：默认保持沉默，只有被点名、被问到你、有人直接接你的话，或确有新信息需要补充时才发言；否则只输出 <NONE>，不要输出任何其他内容。]"
 
 func triggerHint(t model.Trigger, selfID int64) string {
 	switch t.Reason {
