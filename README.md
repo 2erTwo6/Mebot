@@ -358,7 +358,7 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `owner_qq` | 私聊唯一允许的 QQ，也是群命令管理员 |
 | `webhook.*` | 仅接收 Webhook 的监听地址/路径/鉴权 token；token 留空时首次启动自动生成并写回配置 |
 | `bot_name` | 机器人名字，写入群聊系统提示 |
-| `persona` | 追加到群聊和私聊前台系统提示末尾的人设文本：主人声明、回复风格、禁止编造/冒充等都在这里；示例配置已预置，留空则不注入 |
+| `persona` | 追加到群聊和私聊前台系统提示末尾的人设文本：主人声明、称呼、说话风格、禁止编造/冒充等都在这里；示例配置已预置一份角色人设（「丛雨」），整段换成自己想要的即可，留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
 | `groups.proactive` | 主动回复（默认开启）：`probability` 概率阈值（百分比，默认 0.005）与开关；`scenario` 发言后接话窗口（默认 3m）与开关，`scenario.judge` 配置判断模型阈值（默认 2）、最近消息条数（默认 30）与评级标准 |

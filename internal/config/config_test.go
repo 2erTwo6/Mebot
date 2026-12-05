@@ -184,11 +184,11 @@ func TestExampleConfigPresetsOwnerPersona(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mebot.example.yaml must parse: %v", err)
 	}
-	want := fmt.Sprintf("你的主人是 QQ %d", cfg.OwnerQQ)
+	want := fmt.Sprintf("ご主人様是 QQ %d", cfg.OwnerQQ)
 	if !strings.Contains(cfg.Persona, want) {
 		t.Fatalf("example persona should preset the owner line %q, got %q", want, cfg.Persona)
 	}
-	for _, rule := range []string{"1-3 句", "轻松幽默", "只依据上下文回答", "不要冒充其他群成员", "Markdown 代码块", "回复用中文", "不要使用句号作为一句话的结尾"} {
+	for _, rule := range []string{"本座", "ご主人様", "1～4 句", "颜文字", "句末本该是「。」的一律不写出来", "只依据上下文回答", "不冒充其他群成员"} {
 		if !strings.Contains(cfg.Persona, rule) {
 			t.Fatalf("example persona should preset the reply style rule %q, got %q", rule, cfg.Persona)
 		}
