@@ -95,6 +95,7 @@ export LLM_MODEL='your-chat-model'
 
 - `llm.default` 是默认模型连接：任何角色留空的 `base_url`/`api_key`/`model`/`extra_headers` 都会回退到这里。只用一个模型时，只填 `llm.default` 即可，其余角色留空。
 - `llm.group` 走 OpenAI-compatible `/chat/completions`；群聊模型不看原图，只使用图片转述文本或占位符。
+- `llm.proactive_judge` 是情景主动回复的判断模型：连接字段留空时先继承 `llm.group`，再回退 `llm.default`；不需要视觉或 tool calling，建议单独指向一个便宜、响应快的模型。
 - 私有 worker 需要支持 tool calling 的模型；frontdesk 也建议用支持 tool calling 的模型。
 - 启用 `web_search` 后，群聊模型也需要支持 tool calling；群聊会最多进行 4 轮工具调用，然后强制直接回答。
 - `image.caption.enabled: true` 只影响群聊图片；私聊固定不转述。开启群聊转述时还必须配置 `llm.vlm`（其留空的连接字段会回退 `llm.default`，但默认聊天模型通常不支持视觉，建议显式填写视觉模型），否则启动会报错。
@@ -174,7 +175,8 @@ description: 一句话说明什么时候该用这个技能。
 - 默认触发：@ 机器人、回复机器人的消息、唤醒前缀、关键词。
 - 主动回复（`groups.proactive`）：
   - 概率触发：每条非 bot 消息按 `probability.threshold`（百分比，默认 `0.005`，即 0.005%）随机唤醒模型。命中后会在本次请求末尾追加一条临时 user 提示，要求模型按当前情景接一句话，且不能输出 `<NONE>` 回避。
-  - 情景触发：bot 在群里说过话后 `scenario.window`（默认 `3m`）内，每条非 bot 消息都会唤醒模型，并在本次请求末尾追加一条临时 user 提示，让模型结合上下文判断是否发言；不发言只输出 `<NONE>`。
+  - 情景触发：bot 在群里说过话后 `scenario.window`（默认 `3m`）内，每条非 bot 消息都不会直接唤醒群模型，而是先把最近 `scenario.judge.max_messages`（默认 30）条群聊记录发给 `llm.proactive_judge` 做 0-3 评级；只有评级达到 `scenario.judge.threshold`（默认 2）才唤醒群模型。判断模型的系统提示词包含评级标准、`persona` 群聊人格以及 bot 的名字和 QQ 号，群聊记录里 bot 自己的消息也会标成 `[你]`，以便区分谁是谁。
+  - `scenario.judge.criteria` 可以改写评级标准，示例配置里已内置预置版本：0 级=有人明确要求 bot 闭嘴，1 级=各说各的没人接 bot 的话，2 级=群友接了 bot 之前说过的话，3 级=群友明确在说 bot、要求 bot 出来发言。判断模型只输出一个 0-3 的整数；请求失败或输出无法解析时本次不主动回复（fail-closed），避免判断模型故障时误发。
   - 这两条临时 user 提示只存在于当次请求，不会写入历史；模型输出 `<NONE>` 时同样不发送、不落盘，跨轮即消失。主动触发不等待 `groups.reply.cooldown`，队列逐条处理，不合并、不丢弃。概率触发、@/回复/前缀/关键词触发、情景触发本身、自动复读以及群命令输出都会刷新情景计时；bot 自己的消息不会触发这两种机制。
 - 群主/管理员可以发送 `/bz 30m` 暂停主动回复（概率和情景都不再触发；不带参数默认 30 分钟），`/debz` 解除。暂停期间有人 @ 或回复 bot、唤醒前缀、关键词等直接触发仍正常回复；自动复读不受影响。`/bz` 状态只保存在内存中，重启后失效。
 - 群聊自动跟复读：连续两条纯文字消息内容完全相同且来自两个不同用户时，机器人会在 1 秒后跟读一次；图片、合并转发、@、引用、表情等非纯文字消息会打断连续链；同一轮复读只跟一次，复读内容会作为 assistant 消息进入会话上下文。
@@ -358,9 +360,10 @@ SnowLuma ──反向 WS──▶ internal/onebot（事件 / action RPC）
 | `persona` | 追加到群聊和私聊前台系统提示末尾的人设文本：主人声明、回复风格、禁止编造/冒充等都在这里；示例配置已预置，留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
-| `groups.proactive` | 主动回复（默认开启）：`probability` 概率阈值（百分比，默认 0.005）与开关；`scenario` 发言后接话窗口（默认 3m）与开关 |
+| `groups.proactive` | 主动回复（默认开启）：`probability` 概率阈值（百分比，默认 0.005）与开关；`scenario` 发言后接话窗口（默认 3m）与开关，`scenario.judge` 配置判断模型阈值（默认 2）、最近消息条数（默认 30）与评级标准 |
 | `llm.default` | 默认模型连接；各角色留空的 `base_url`/`api_key`/`model`/`extra_headers` 都回退到这里 |
 | `llm.group` | 群聊模型；`context_budget` 为群聊输入 token 预算，默认 512K，0 表示关闭 |
+| `llm.proactive_judge` | 情景主动回复判断模型；连接字段留空时先继承 `llm.group`，再回退 `llm.default` |
 | `llm.vlm` | 群聊图片转述模型；仅 `image.caption.enabled: true` 时需要；连接字段留空时回退 `llm.default` |
 | `image.caption` | 群聊图片 VLM 转述；私聊固定关闭 |
 | `llm.private.*` | frontdesk / worker 模型；缺省先继承 `llm.group`，再回退 `llm.default` |
@@ -387,7 +390,7 @@ go test -race ./...   # 需要 C 编译器；当前仓库不强依赖
 - `internal/imagehash`：同图/近似图/不同图距离。
 - `internal/media`：近似图只调用一次 VLM；失败时记录失败状态。
 - `internal/onebot`：反向 WS 鉴权、事件接收、action echo。
-- `internal/reply`：触发、prompt、发送、回复入库。
+- `internal/reply`：触发、判断模型评级、prompt、发送、回复入库。
 - `internal/agent`：frontdesk 派活 → worker → 通知/交付，以及满槽报忙。
 - `internal/app`：真实 WS → 群消息入库 → @ 触发 → 发送的端到端流程。
 - `internal/schedule`：每天/每周/间隔/一次规则、下次执行时间与汇报偏移。

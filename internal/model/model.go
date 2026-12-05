@@ -319,8 +319,9 @@ const (
 	// TriggerProbability is the random per-message wake-up. The model is told
 	// to say something and must not answer <NONE>.
 	TriggerProbability TriggerReason = "probability"
-	// TriggerScenario fires for every message shortly after the bot spoke. The
-	// model judges whether to join and may answer <NONE>.
+	// TriggerScenario fires for every message shortly after the bot spoke. A
+	// dedicated judge model rates the situation; only an accepted rating wakes
+	// the group model.
 	TriggerScenario TriggerReason = "scenario"
 )
 

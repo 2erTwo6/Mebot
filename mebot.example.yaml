@@ -51,12 +51,24 @@ groups:
     probability:
       enabled: true
       threshold: 0.005
-    # 情景主动回复：bot 最近在群里说过话后的 window 内，每条消息都会让模型
-    # 结合上下文判断是否接话；模型可以输出 <NONE> 保持沉默。
+    # 情景主动回复：bot 最近在群里说过话后的 window 内，每条非 bot 消息都会
+    # 先交给“主动回复判断模型”给当前情境做 0-3 评级，达到 judge.threshold
+    # 才唤醒群聊模型接话。
     # 概率触发、@/回复/前缀/关键词触发、情景触发本身以及自动复读都会刷新窗口。
     scenario:
       enabled: true
       window: 3m
+      judge:
+        # 评级 >= threshold 才触发主动回复；0-3，默认 2。
+        threshold: 2
+        # 交给判断模型的最近群聊条数，默认 30。
+        max_messages: 30
+        # 评级标准会作为系统提示词发给判断模型，可按需改写。
+        criteria: |
+          0级：群内已经有人明确对你表达了不满，要求你闭嘴
+          1级：大家都只在说自己的，没有人接你的话
+          2级：群里的人接了你之前说过的话
+          3级：群里的人很明确在说你，要求你出来发言
 
 llm:
   # 默认模型：下面任何一处留空的 base_url / api_key / model / extra_headers
@@ -70,6 +82,12 @@ llm:
   group:
     context_budget: 524288  # 默认 512K token；输入 token 超过此值时压缩最早的 1/4 群聊消息；0 = 关闭
     timeout: 120s
+
+  # 主动回复判断模型：情景主动回复触发时，先用它给当前情境做 0-3 评级。
+  # 连接字段留空时先继承 llm.group，再回退 llm.default；只填 model 就能换成
+  # 更便宜的判断模型。它不需要视觉或 tool calling 能力。
+  proactive_judge:
+    timeout: 30s
 
   # 图片转述只用于群聊（含 QQ 表情包）；私聊固定不转述，直接把原图交给支持视觉的前台模型。
   # 要启用群聊转述：设置 image.caption.enabled: true，并补上下面这段。

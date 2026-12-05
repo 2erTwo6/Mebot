@@ -122,12 +122,36 @@ type ProbabilityConfig struct {
 	Threshold float64 `yaml:"threshold"`
 }
 
-// ScenarioConfig keeps waking the group model for Window after the bot last
-// spoke. Every message in that window is judged by the model, which may answer
-// <NONE> to stay silent.
+// ScenarioConfig keeps watching a group for Window after the bot last spoke.
+// Every message in that window is first rated by the proactive judge model; the
+// group model is only woken when the rating reaches Judge.Threshold.
 type ScenarioConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	Window  Duration `yaml:"window"`
+	Enabled bool        `yaml:"enabled"`
+	Window  Duration    `yaml:"window"`
+	Judge   JudgeConfig `yaml:"judge"`
+}
+
+// DefaultScenarioJudgeCriteria is the preset 0-3 rubric handed to the proactive
+// judge model. Users may replace it with their own wording.
+const DefaultScenarioJudgeCriteria = `0级：群内已经有人明确对你表达了不满，要求你闭嘴
+1级：大家都只在说自己的，没有人接你的话
+2级：群里的人接了你之前说过的话
+3级：群里的人很明确在说你，要求你出来发言`
+
+// DefaultScenarioJudgeMessages is the preset transcript size: the judge sees the
+// most recent 30 messages of the group.
+const DefaultScenarioJudgeMessages = 30
+
+// DefaultScenarioJudgeThreshold is the lowest rating that wakes the group model.
+const DefaultScenarioJudgeThreshold = 2
+
+// JudgeConfig controls the scenario proactive judge. Threshold is the minimum
+// 0-3 rating that triggers a reply; MaxMessages caps the transcript; Criteria
+// replaces the preset rating rubric in the judge system prompt.
+type JudgeConfig struct {
+	Threshold   int    `yaml:"threshold"`
+	MaxMessages int    `yaml:"max_messages"`
+	Criteria    string `yaml:"criteria"`
 }
 
 // LLMConfig holds the models used for each role.
@@ -137,7 +161,10 @@ type LLMConfig struct {
 	Default DefaultModel `yaml:"default"`
 	Group   Endpoint     `yaml:"group"`
 	VLM     Endpoint     `yaml:"vlm"`
-	Private PrivateLLM   `yaml:"private"`
+	// ProactiveJudge rates the current group situation before a scenario reply.
+	// Blank connection fields inherit llm.group and then llm.default.
+	ProactiveJudge Endpoint   `yaml:"proactive_judge"`
+	Private        PrivateLLM `yaml:"private"`
 }
 
 // DefaultModel is the shared connection profile used to fill blank endpoint
@@ -331,6 +358,9 @@ func Parse(raw []byte, dir string) (*Config, error) {
 	// roles inherit the (already filled) group endpoint.
 	inheritDefault(&cfg.LLM.Group, cfg.LLM.Default)
 	inheritDefault(&cfg.LLM.VLM, cfg.LLM.Default)
+	// The judge inherits the group connection, which already fell back to the
+	// default model, so an explicit llm.group wins over llm.default.
+	inheritEndpoint(&cfg.LLM.ProactiveJudge, cfg.LLM.Group)
 	inheritEndpoint(&cfg.LLM.Private.Orchestrator, cfg.LLM.Group)
 	inheritEndpoint(&cfg.LLM.Private.Worker, cfg.LLM.Group)
 	if err := cfg.Validate(); err != nil {
@@ -422,12 +452,18 @@ func defaults() *Config {
 				Scenario: ScenarioConfig{
 					Enabled: true,
 					Window:  Duration(3 * time.Minute),
+					Judge: JudgeConfig{
+						Threshold:   DefaultScenarioJudgeThreshold,
+						MaxMessages: DefaultScenarioJudgeMessages,
+						Criteria:    DefaultScenarioJudgeCriteria,
+					},
 				},
 			},
 		},
 		LLM: LLMConfig{
-			Group: Endpoint{ContextBudget: 512 << 10, Timeout: Duration(120 * time.Second)},
-			VLM:   Endpoint{Timeout: Duration(180 * time.Second)},
+			Group:          Endpoint{ContextBudget: 512 << 10, Timeout: Duration(120 * time.Second)},
+			VLM:            Endpoint{Timeout: Duration(180 * time.Second)},
+			ProactiveJudge: Endpoint{Timeout: Duration(30 * time.Second)},
 			Private: PrivateLLM{
 				Orchestrator: Endpoint{Timeout: Duration(300 * time.Second)},
 				Worker:       Endpoint{Timeout: Duration(-1)},
@@ -532,6 +568,20 @@ func (c *Config) Validate() error {
 	}
 	if c.Groups.Proactive.Scenario.Window < 0 {
 		return fmt.Errorf("groups.proactive.scenario.window must not be negative")
+	}
+	judge := &c.Groups.Proactive.Scenario.Judge
+	if judge.Threshold < 0 || judge.Threshold > 3 {
+		return fmt.Errorf("groups.proactive.scenario.judge.threshold must be between 0 and 3")
+	}
+	if judge.MaxMessages <= 0 {
+		judge.MaxMessages = DefaultScenarioJudgeMessages
+	}
+	if judge.MaxMessages > 200 {
+		return fmt.Errorf("groups.proactive.scenario.judge.max_messages must not exceed 200")
+	}
+	judge.Criteria = strings.TrimSpace(judge.Criteria)
+	if judge.Criteria == "" {
+		judge.Criteria = DefaultScenarioJudgeCriteria
 	}
 	if c.Image.MaxBytes <= 0 {
 		c.Image.MaxBytes = 20 << 20

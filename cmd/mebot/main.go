@@ -77,6 +77,7 @@ func main() {
 	}
 
 	groupLLM := llm.New(cfg.LLM.Group, log)
+	judgeLLM := llm.New(cfg.LLM.ProactiveJudge, log)
 	orchestrator := llm.New(cfg.LLM.Private.Orchestrator, log)
 	workerLLM := llm.New(cfg.LLM.Private.Worker, log)
 	var vlm *llm.Client
@@ -88,6 +89,7 @@ func main() {
 	mediaPipeline := media.New(st, cfg.Image, cfg.MediaDir(), vlm, log)
 	mediaPipeline.SetMessageFetcher(ob)
 	replyEngine := reply.New(st, cfg, groupLLM, ob, log)
+	replyEngine.SetProactiveJudge(judgeLLM)
 	agentManager := agent.New(st, cfg, orchestrator, workerLLM, ob, log)
 	agentManager.SetReadyCheck(ob.Connected)
 	agentManager.SetSkillsDir(skillsDir)

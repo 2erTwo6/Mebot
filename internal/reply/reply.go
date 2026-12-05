@@ -31,6 +31,7 @@ type Engine struct {
 	store  *store.Store
 	cfg    *config.Config
 	llm    *llm.Client
+	judge  *llm.Client
 	search *websearch.Client
 	api    Sender
 	log    *slog.Logger
@@ -289,8 +290,8 @@ func (e *Engine) worker(sessionID string, groupID int64, groupName string) *grou
 }
 
 // enqueue appends a request and wakes the worker. The queue is intentionally
-// unbounded: scenario mode can generate one request per group message and no
-// message may be dropped just because a reply is slow.
+// unbounded: scenario mode can enqueue one judge request per group message and
+// no message may be dropped just because a reply is slow.
 func (w *groupWorker) enqueue(req request) {
 	w.queueMu.Lock()
 	w.queue = append(w.queue, req)
@@ -337,8 +338,8 @@ func (w *groupWorker) run() {
 
 // process applies requests in arrival order. Adjacent explicit triggers still
 // coalesce as before, but proactive/scenario triggers never merge: every
-// message inside the scenario window deserves its own model turn. Controls run
-// in place, so /clear never overtakes a generation that started before it.
+// message inside the scenario window deserves its own judge decision. Controls
+// run in place, so /clear never overtakes a generation that started before it.
 func (w *groupWorker) process(reqs []request) {
 	for i := 0; i < len(reqs); {
 		if w.engine.ctx.Err() != nil {
@@ -407,10 +408,15 @@ func (w *groupWorker) reply(t *model.Trigger) {
 	if model.IsProactiveReason(t.Reason) && w.engine.GroupMuted(w.groupID) {
 		return
 	}
+	// Scenario replies are gated by a dedicated judge model: only ratings at or
+	// above the configured threshold wake the group model.
+	if t.Reason == model.TriggerScenario && !w.scenarioJudgeAllows(w.engine.ctx, t) {
+		return
+	}
 	// Respect cooldown for direct triggers by waiting instead of dropping; the
 	// snapshot below will include messages that arrived while waiting.
-	// Proactive/scenario triggers intentionally bypass pacing: every message in
-	// the scenario window gets its own model turn.
+	// Proactive/scenario triggers intentionally bypass pacing: the judge decides
+	// each scenario message on its own, and an accepted one must not wait.
 	if !model.IsProactiveReason(t.Reason) {
 		if cd := w.engine.cfg.Groups.Reply.Cooldown.D(); cd > 0 {
 			w.mu.Lock()

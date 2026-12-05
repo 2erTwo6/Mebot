@@ -69,8 +69,18 @@ func TestLoadExpandsEnvAndResolvesPaths(t *testing.T) {
 	if !cfg.Groups.Proactive.Scenario.Enabled || cfg.Groups.Proactive.Scenario.Window.D() != 3*time.Minute {
 		t.Fatalf("scenario defaults = %#v", cfg.Groups.Proactive.Scenario)
 	}
+	judge := cfg.Groups.Proactive.Scenario.Judge
+	if judge.Threshold != 2 || judge.MaxMessages != 30 || !strings.Contains(judge.Criteria, "2级：群里的人接了你之前说过的话") {
+		t.Fatalf("scenario judge defaults = %#v", judge)
+	}
 	if cfg.LLM.Private.Orchestrator.BaseURL != "https://example.com/v1" {
 		t.Fatalf("orchestrator did not inherit base url: %#v", cfg.LLM.Private.Orchestrator)
+	}
+	if cfg.LLM.ProactiveJudge.BaseURL != "https://example.com/v1" || cfg.LLM.ProactiveJudge.Model != "group-model" {
+		t.Fatalf("proactive judge did not inherit group endpoint: %#v", cfg.LLM.ProactiveJudge)
+	}
+	if cfg.LLM.ProactiveJudge.Timeout.D() != 30*time.Second {
+		t.Fatalf("proactive judge timeout = %v", cfg.LLM.ProactiveJudge.Timeout.D())
 	}
 	if !cfg.GroupAllowed(67890) || cfg.GroupAllowed(1) {
 		t.Fatal("group allowlist failed")
@@ -89,7 +99,13 @@ func TestProactiveConfigOverridesAndValidation(t *testing.T) {
 			"      threshold: 12.5\n"+
 			"    scenario:\n"+
 			"      enabled: false\n"+
-			"      window: 45s", 1)
+			"      window: 45s\n"+
+			"      judge:\n"+
+			"        threshold: 3\n"+
+			"        max_messages: 50\n"+
+			"        criteria: |\n"+
+			"          自定义0级\n"+
+			"          自定义3级", 1)
 	cfg, err := Parse([]byte(override), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +116,11 @@ func TestProactiveConfigOverridesAndValidation(t *testing.T) {
 	if cfg.Groups.Proactive.Scenario.Enabled || cfg.Groups.Proactive.Scenario.Window.D() != 45*time.Second {
 		t.Fatalf("scenario = %#v", cfg.Groups.Proactive.Scenario)
 	}
+	if cfg.Groups.Proactive.Scenario.Judge.Threshold != 3 ||
+		cfg.Groups.Proactive.Scenario.Judge.MaxMessages != 50 ||
+		cfg.Groups.Proactive.Scenario.Judge.Criteria != "自定义0级\n自定义3级" {
+		t.Fatalf("scenario judge = %#v", cfg.Groups.Proactive.Scenario.Judge)
+	}
 
 	badThreshold := strings.Replace(override, "threshold: 12.5", "threshold: 101", 1)
 	if _, err := Parse([]byte(badThreshold), t.TempDir()); err == nil {
@@ -108,6 +129,46 @@ func TestProactiveConfigOverridesAndValidation(t *testing.T) {
 	badWindow := strings.Replace(override, "window: 45s", "window: -1s", 1)
 	if _, err := Parse([]byte(badWindow), t.TempDir()); err == nil {
 		t.Fatal("expected scenario window error")
+	}
+	badJudgeThreshold := strings.Replace(override, "threshold: 3", "threshold: 4", 1)
+	if _, err := Parse([]byte(badJudgeThreshold), t.TempDir()); err == nil {
+		t.Fatal("expected scenario judge threshold error")
+	}
+}
+
+func TestProactiveJudgeInheritsGroupBeforeDefault(t *testing.T) {
+	raw := `
+owner_qq: 1
+onebot:
+  access_token: tok
+llm:
+  default:
+    base_url: https://default.example/v1
+    api_key: default-key
+    model: default-model
+  group:
+    base_url: https://group.example/v1
+    model: group-model
+  private:
+    orchestrator: {}
+    worker: {}
+image:
+  caption:
+    enabled: false
+`
+	cfg, err := Parse([]byte(raw), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	judge := cfg.LLM.ProactiveJudge
+	if judge.BaseURL != "https://group.example/v1" || judge.Model != "group-model" {
+		t.Fatalf("judge should inherit llm.group before llm.default: %#v", judge)
+	}
+	if judge.APIKey != "default-key" {
+		t.Fatalf("judge should fall back to the default api key: %#v", judge)
+	}
+	if judge.Timeout.D() != 30*time.Second {
+		t.Fatalf("judge timeout = %v", judge.Timeout.D())
 	}
 }
 

@@ -142,6 +142,37 @@ func TestGroupProbabilityTriggerEndToEnd(t *testing.T) {
 	waitStoredAssistant(t, st, "qq:group:123")
 }
 
+func TestGroupScenarioJudgeSuppressesLowRating(t *testing.T) {
+	application, st, sender, engine := newProactiveTestApp(t, config.ProactiveConfig{
+		Scenario: config.ScenarioConfig{
+			Enabled: true, Window: config.Duration(3 * time.Minute),
+			Judge: config.JudgeConfig{Threshold: 2, MaxMessages: 30},
+		},
+	})
+	judged := make(chan struct{}, 1)
+	judgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		judged <- struct{}{}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"1"},"finish_reason":"stop"}]}`))
+	}))
+	defer judgeSrv.Close()
+	engine.SetProactiveJudge(llm.New(config.Endpoint{
+		BaseURL: judgeSrv.URL, Model: "judge", Timeout: config.Duration(5 * time.Second),
+	}, nil))
+
+	engine.MarkBotSpoke(123)
+	submitPlainGroupMessage(t, application, st, 103)
+	select {
+	case <-judged:
+	case <-time.After(3 * time.Second):
+		t.Fatal("judge was not called")
+	}
+	select {
+	case text := <-sender.group:
+		t.Fatalf("low rating still produced a group reply: %q", text)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 func TestSelfGroupMessageDoesNotTriggerProactive(t *testing.T) {
 	application, st, sender, _ := newProactiveTestApp(t, config.ProactiveConfig{
 		Probability: config.ProbabilityConfig{Enabled: true, Threshold: 100},

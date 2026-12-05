@@ -52,9 +52,9 @@ func (e *Engine) MarkBotSpoke(groupID int64) {
 }
 
 // ProactiveReason decides whether a group message that matched no explicit
-// trigger should still wake the model. The scenario window wins over the
-// random roll: when the bot is already chatting every message is judged, so
-// there is no reason to spend a probability roll on it.
+// trigger enters a proactive path. The scenario window wins over the random
+// roll: when the bot has just spoken, every message is rated by the judge
+// model, so there is no reason to spend a probability roll on it.
 func (e *Engine) ProactiveReason(groupID int64) model.TriggerReason {
 	if e == nil || e.cfg == nil || groupID == 0 {
 		return ""

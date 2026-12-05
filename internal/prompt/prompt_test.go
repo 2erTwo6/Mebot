@@ -87,6 +87,45 @@ func TestBuildGroupProactiveHintsUseSeparateUserTurns(t *testing.T) {
 	}
 }
 
+func TestBuildProactiveJudgePrompt(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明", SenderRole: model.GroupRoleAdmin,
+			Parts: []model.Part{{Type: model.PartText, Text: "你觉得呢"}}},
+		{ID: 2, Role: "assistant", SenderName: "Mebot",
+			Parts: []model.Part{{Type: model.PartText, Text: "我觉得挺好"}}},
+		{ID: 3, Role: "user", SenderName: "",
+			Parts: []model.Part{{Type: model.PartNotice, Text: "[群禁言] 群主禁言了小明 10 分钟"}}},
+	}
+	out := BuildProactiveJudge(msgs, JudgeOptions{
+		BotName: "Mebot", BotQQ: 999, Persona: "说话简洁，不说 emoji",
+		Criteria:  "0级：闭嘴\n1级：各说各的\n2级：接话\n3级：叫你出来",
+		GroupName: "测试群", GroupID: 123,
+	})
+	if len(out) != 2 || out[0].Role != "system" || out[1].Role != "user" {
+		t.Fatalf("judge messages = %#v", out)
+	}
+	system, _ := out[0].Content.(string)
+	for _, want := range []string{"QQ 号 999", "Mebot", "说话简洁，不说 emoji", "3级：叫你出来", "测试群"} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("judge system prompt missing %q: %s", want, system)
+		}
+	}
+	transcript, _ := out[1].Content.(string)
+	for _, want := range []string{
+		"[QQ:42|小明|管理员] 你觉得呢",
+		"[你|Mebot|QQ:999] 我觉得挺好",
+		"[群管理] [群禁言] 群主禁言了小明 10 分钟",
+		"最近 3 条群聊记录",
+	} {
+		if !strings.Contains(transcript, want) {
+			t.Fatalf("judge transcript missing %q: %s", want, transcript)
+		}
+	}
+	if got := BuildProactiveJudge(nil, JudgeOptions{BotName: "Mebot"}); got != nil {
+		t.Fatalf("empty transcript should build no messages: %#v", got)
+	}
+}
+
 func TestBuildGroupUsesCaptionOnlyAndPlaceholder(t *testing.T) {
 	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
 		Parts: []model.Part{{Type: model.PartImage, ImageID: "img"}}}}
