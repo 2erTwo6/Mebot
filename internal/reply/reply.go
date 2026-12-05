@@ -478,13 +478,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		return
 	}
 	text = strings.TrimSpace(text)
-	if text == "" {
-		return
-	}
-	if model.IsNoneReply(text) {
-		// <NONE> never becomes a chat message, but it does become part of the
-		// bot's own history: later turns need to see when it chose silence.
-		w.persistGroupSilence(amnesia)
+	if text == "" || model.IsNoneReply(text) {
 		return
 	}
 	// A /bz may have arrived while this proactive generation was running.
@@ -719,8 +713,9 @@ func (w *groupWorker) groupMessageExists(platformMessageID int64) bool {
 
 func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextTrace string) bool {
 	if model.IsNoneReply(text) {
-		// <NONE> means "stay silent". Callers persist it through
-		// persistGroupSilence; this guard only keeps it off the wire.
+		// <NONE> means "stay silent". It is deliberately never stored: keeping
+		// it would teach the model that silent turns are part of the history
+		// and bias later proactive judgments.
 		return true
 	}
 	display := format.StripMarkdown(text)
@@ -809,29 +804,6 @@ func (w *groupWorker) persistGroupAssistant(text string, t *model.Trigger, amnes
 		w.engine.log.Error("store group reply", "err", err)
 	}
 	_ = w.engine.store.TouchSessionBotReply(w.engine.ctx, w.sessionID, time.Now().UnixMilli())
-}
-
-// persistGroupSilence records an explicit <NONE> decision in the group history
-// without sending anything or touching the bot-reply timestamp. Later turns see
-// the silence as an assistant message, so the model can remember how often it
-// kept quiet instead of re-judging from scratch.
-func (w *groupWorker) persistGroupSilence(amnesia bool) {
-	if amnesia {
-		w.engine.AppendAmnesiaAssistant(w.sessionID, model.NoneReply, nil, "")
-		return
-	}
-	now := time.Now().UnixMilli()
-	msg := &model.Message{
-		SessionID:  w.sessionID,
-		Role:       "assistant",
-		SenderName: w.engine.cfg.BotName,
-		Parts:      []model.Part{{Type: model.PartText, Text: model.NoneReply}},
-		EventTime:  now,
-		CreatedAt:  now,
-	}
-	if _, _, err := w.engine.store.InsertMessageWithImages(w.engine.ctx, msg, nil); err != nil {
-		w.engine.log.Error("store group silence", "group_id", w.groupID, "err", err)
-	}
 }
 
 func (w *groupWorker) snapshotAssets(messages []model.Message) (map[string]model.ImageAsset, map[int64]model.Message, error) {

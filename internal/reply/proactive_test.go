@@ -2,7 +2,6 @@ package reply
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -149,7 +148,7 @@ func TestGroupSendRefreshesScenarioWindowButNoneDoesNot(t *testing.T) {
 	}
 }
 
-func TestScenarioNoneReplyIsPersisted(t *testing.T) {
+func TestScenarioNoneReplyStaysEphemeral(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/test.db")
 	if err != nil {
 		t.Fatal(err)
@@ -227,76 +226,28 @@ func TestScenarioNoneReplyIsPersisted(t *testing.T) {
 		t.Fatalf("scenario hint missing from request: %s", body)
 	}
 	if strings.Contains(body, `"role":"assistant"`) {
-		t.Fatalf("request must not contain an assistant turn before any silence: %s", body)
+		t.Fatalf("request must not contain an assistant turn: %s", body)
 	}
 
-	waitAssistant(t, st, s.ID, 1)
 	insert(101, "怎么不说话")
 	submit(101)
 	body = readBody()
-	if !hasAssistantSilence(body) {
-		t.Fatalf("the stored <NONE> turn is missing from the next request: %s", body)
+	if strings.Contains(body, `"role":"assistant"`) {
+		t.Fatalf("a <NONE> turn leaked into the next request: %s", body)
 	}
-	waitAssistant(t, st, s.ID, 2)
 
 	msgs, err := st.ListMessagesUpTo(ctx, s.ID, 1000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 4 {
-		t.Fatalf("stored messages = %d, want two user turns and two <NONE> records", len(msgs))
+	if len(msgs) != 2 {
+		t.Fatalf("stored messages = %d, want only the two user messages", len(msgs))
 	}
 	for _, msg := range msgs {
-		if msg.Role != "user" && msg.PlainText() != model.NoneReply {
-			t.Fatalf("unexpected persisted message %#v", msg)
+		if msg.Role != "user" {
+			t.Fatalf("unexpected persisted role %q: %#v", msg.Role, msg)
 		}
 	}
-}
-
-// waitAssistant blocks until at least want assistant messages are stored.
-func waitAssistant(t *testing.T, st *store.Store, sessionID string, want int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		msgs, err := st.ListMessagesUpTo(context.Background(), sessionID, 1000, 0)
-		if err == nil {
-			assistants := 0
-			for _, msg := range msgs {
-				if msg.Role == "assistant" && msg.PlainText() == model.NoneReply {
-					assistants++
-				}
-			}
-			if assistants >= want {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("stored <NONE> messages never reached %d", want)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-func hasAssistantSilence(body string) bool {
-	var req struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal([]byte(body), &req); err != nil {
-		return false
-	}
-	for _, msg := range req.Messages {
-		if msg.Role != "assistant" {
-			continue
-		}
-		var content string
-		if err := json.Unmarshal(msg.Content, &content); err == nil && content == model.NoneReply {
-			return true
-		}
-	}
-	return false
 }
 
 func TestScenarioProcessesEveryQueuedMessage(t *testing.T) {
