@@ -391,10 +391,14 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 		return 0, false, err
 	}
 	for _, a := range assets {
+		sticker := 0
+		if a.IsSticker {
+			sticker = 1
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO image_assets
-			(id, status, source_url, source_message_id, created_at, updated_at)
-			VALUES(?,?,?,?,?,?)`,
-			a.ID, model.ImagePendingDownload, a.SourceURL, msg.ID, now, now); err != nil {
+			(id, status, sticker, source_url, source_message_id, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?)`,
+			a.ID, model.ImagePendingDownload, sticker, a.SourceURL, msg.ID, now, now); err != nil {
 			return 0, false, fmt.Errorf("insert image placeholder: %w", err)
 		}
 	}
@@ -591,23 +595,25 @@ func (s *Store) ListMessagesByPlatformIDs(ctx context.Context, sessionID string,
 
 const imageColumns = `id, sha256, phash, dhash, canonical_id, status, local_path, vision_path,
 	source_url, source_message_id, mime, width, height, size_bytes, caption, caption_model,
-	attempts, last_error, created_at, updated_at`
+	attempts, last_error, created_at, updated_at, sticker`
 
 func scanImage(row interface{ Scan(...any) error }) (*model.ImageAsset, error) {
 	var (
 		v              model.ImageAsset
 		sha, canonical sql.NullString
 		ph, dh         sql.NullInt64
+		sticker        int
 	)
 	err := row.Scan(&v.ID, &sha, &ph, &dh, &canonical, &v.Status, &v.LocalPath, &v.VisionPath,
 		&v.SourceURL, &v.SourceMessageID, &v.MIME, &v.Width, &v.Height, &v.SizeBytes,
-		&v.Caption, &v.CaptionModel, &v.Attempts, &v.LastError, &v.CreatedAt, &v.UpdatedAt)
+		&v.Caption, &v.CaptionModel, &v.Attempts, &v.LastError, &v.CreatedAt, &v.UpdatedAt, &sticker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	v.IsSticker = sticker != 0
 	if sha.Valid {
 		v.Sha256 = sha.String
 	}
@@ -690,9 +696,22 @@ func (s *Store) SetImageDownloaded(ctx context.Context, a *model.ImageAsset) err
 	return err
 }
 
-func (s *Store) SetImageDuplicate(ctx context.Context, id, canonicalID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'duplicate', canonical_id = ?, local_path = '', vision_path = '', updated_at = ? WHERE id = ?`,
-		canonicalID, NowMS(), id)
+func (s *Store) SetImageDuplicate(ctx context.Context, id, canonicalID string, isSticker bool) error {
+	sticker := 0
+	if isSticker {
+		sticker = 1
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE image_assets SET status = 'duplicate', canonical_id = ?, sticker = ?, local_path = '', vision_path = '', updated_at = ? WHERE id = ?`,
+		canonicalID, sticker, NowMS(), id); err != nil {
+		return err
+	}
+	if !isSticker {
+		return nil
+	}
+	// The canonical asset owns the caption. If the same bytes were first seen
+	// as a plain image, upgrade it so the shared caption is tagged as a sticker
+	// and future group prompts render [表情包: ...].
+	_, err := s.db.ExecContext(ctx, `UPDATE image_assets SET sticker = 1, updated_at = ? WHERE id = ? AND sticker = 0`, NowMS(), canonicalID)
 	return err
 }
 

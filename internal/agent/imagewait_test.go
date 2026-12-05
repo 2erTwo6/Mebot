@@ -41,7 +41,7 @@ func TestWaitForImageDownloadLoadsCanonicalAfterDedup(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetImageDuplicate(ctx, "dup", "orig"); err != nil {
+	if err := st.SetImageDuplicate(ctx, "dup", "orig", false); err != nil {
 		t.Fatal(err)
 	}
 

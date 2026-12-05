@@ -148,13 +148,22 @@ func TestParseStickerIsImageInGroupAndFaceInPrivate(t *testing.T) {
 	if len(groupSticker.Images) != 1 || groupSticker.Parts[0].Type != model.PartImage {
 		t.Fatalf("group sticker parts = %#v images=%#v", groupSticker.Parts, groupSticker.Images)
 	}
+	if !groupSticker.Images[0].IsSticker {
+		t.Fatalf("group sticker image not marked: %#v", groupSticker.Images[0])
+	}
 	groupMarket := mk("group", marketJSON)
 	if len(groupMarket.Images) != 1 || groupMarket.Parts[0].Type != model.PartImage {
 		t.Fatalf("group market face parts = %#v images=%#v", groupMarket.Parts, groupMarket.Images)
 	}
+	if !groupMarket.Images[0].IsSticker {
+		t.Fatalf("group market face not marked: %#v", groupMarket.Images[0])
+	}
 	groupNormal := mk("group", normalJSON)
 	if len(groupNormal.Images) != 1 || groupNormal.Parts[0].Type != model.PartImage {
 		t.Fatalf("group normal image parts = %#v images=%#v", groupNormal.Parts, groupNormal.Images)
+	}
+	if groupNormal.Images[0].IsSticker {
+		t.Fatalf("normal image marked as sticker: %#v", groupNormal.Images[0])
 	}
 
 	privateSticker := mk("private", stickerJSON)
@@ -168,6 +177,9 @@ func TestParseStickerIsImageInGroupAndFaceInPrivate(t *testing.T) {
 	privateNormal := mk("private", normalJSON)
 	if len(privateNormal.Images) != 1 || privateNormal.Parts[0].Type != model.PartImage {
 		t.Fatalf("private normal image parts = %#v images=%#v", privateNormal.Parts, privateNormal.Images)
+	}
+	if privateNormal.Images[0].IsSticker {
+		t.Fatalf("private normal image marked as sticker: %#v", privateNormal.Images[0])
 	}
 }
 

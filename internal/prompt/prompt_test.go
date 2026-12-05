@@ -52,6 +52,31 @@ func TestBuildGroupUsesCaptionAndSenderMetadata(t *testing.T) {
 	}
 }
 
+func TestGroupImageTextKeepsStickerLabel(t *testing.T) {
+	images := map[string]model.ImageAsset{
+		"img": {
+			ID: "img", Status: model.ImageDone, Caption: "一只橘猫趴在窗台上",
+		},
+		"sticker": {
+			ID: "sticker", Status: model.ImageDone, IsSticker: true,
+			Caption: "定性：卖萌。\n标签：猫、无语、可爱。\n画面：一只橘猫盯着镜头。",
+		},
+		"dup": {
+			ID: "dup", Status: model.ImageDuplicate, CanonicalID: "sticker",
+		},
+	}
+	if got := GroupImageText("img", images); got != "[图片: 一只橘猫趴在窗台上]" {
+		t.Fatalf("image text = %q", got)
+	}
+	want := "[表情包: 定性：卖萌。 标签：猫、无语、可爱。 画面：一只橘猫盯着镜头。]"
+	if got := GroupImageText("sticker", images); got != want {
+		t.Fatalf("sticker text = %q", got)
+	}
+	if got := GroupImageText("dup", images); got != want {
+		t.Fatalf("duplicate sticker text = %q", got)
+	}
+}
+
 func TestBuildGroupProactiveHintsUseSeparateUserTurns(t *testing.T) {
 	msgs := []model.Message{
 		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明",

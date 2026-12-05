@@ -116,7 +116,7 @@ func TestImageAssetsAndLinks(t *testing.T) {
 	st := openTest(t)
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 8, "g")
-	asset := model.ImageAsset{ID: "img-1", SourceURL: "https://example.com/a.jpg"}
+	asset := model.ImageAsset{ID: "img-1", SourceURL: "https://example.com/a.jpg", IsSticker: true}
 	msg := &model.Message{SessionID: s.ID, Role: "user",
 		Parts: []model.Part{{Type: model.PartImage, ImageID: "img-1"}}}
 	id, inserted, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{asset})
@@ -124,7 +124,7 @@ func TestImageAssetsAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	img, err := st.GetImage(ctx, "img-1")
-	if err != nil || img == nil || img.SourceMessageID != id {
+	if err != nil || img == nil || img.SourceMessageID != id || !img.IsSticker {
 		t.Fatalf("image=%#v err=%v", img, err)
 	}
 	a := &model.ImageAsset{ID: "img-1", Sha256: "abc", PHash: 1, DHash: 2, HasHashes: true,
@@ -142,6 +142,33 @@ func TestImageAssetsAndLinks(t *testing.T) {
 	img, _ = st.GetImage(ctx, "img-1")
 	if img.Status != model.ImageDone || img.Caption != "一只猫" {
 		t.Fatalf("img=%#v", img)
+	}
+}
+
+func TestImageDuplicatePropagatesStickerFlag(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 8, "g")
+	insert := func(id string) {
+		msg := &model.Message{SessionID: s.ID, Role: "user",
+			Parts: []model.Part{{Type: model.PartImage, ImageID: id}}}
+		if _, _, err := st.InsertMessageWithImages(ctx, msg,
+			[]model.ImageAsset{{ID: id, SourceURL: "https://example.com/" + id + ".gif"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("orig")
+	insert("dup")
+	if err := st.SetImageDuplicate(ctx, "dup", "orig", true); err != nil {
+		t.Fatal(err)
+	}
+	orig, _ := st.GetImage(ctx, "orig")
+	dup, _ := st.GetImage(ctx, "dup")
+	if orig == nil || !orig.IsSticker {
+		t.Fatalf("canonical sticker flag = %#v", orig)
+	}
+	if dup == nil || !dup.IsSticker || dup.CanonicalID != "orig" {
+		t.Fatalf("duplicate = %#v", dup)
 	}
 }
 
@@ -381,6 +408,8 @@ func TestMigration008RebuildsTasksAndMapsRevoked(t *testing.T) {
 		`CREATE TABLE sessions (id TEXT PRIMARY KEY)`,
 		// Later migrations (010) ALTER messages, which exists at real version 7.
 		`CREATE TABLE messages (id INTEGER PRIMARY KEY)`,
+		// Later migrations (012) ALTER image_assets, which also exists at v7.
+		`CREATE TABLE image_assets (id TEXT PRIMARY KEY)`,
 		`INSERT INTO sessions(id) VALUES('qq:private:42')`,
 		`CREATE TABLE tasks (
 			id TEXT PRIMARY KEY,

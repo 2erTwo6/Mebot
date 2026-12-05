@@ -8,8 +8,10 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -318,4 +320,108 @@ func TestGroupDuplicateOfPrivateImageGetsCaption(t *testing.T) {
 	priv, _ := st.GetImage(ctx, "pimg")
 	g, _ := st.GetImage(ctx, "gimg")
 	t.Fatalf("timeout: private=%#v group=%#v calls=%d", priv, g, vlmCalls.Load())
+}
+
+func TestCaptionPromptDistinguishesSticker(t *testing.T) {
+	p := &Pipeline{cfg: config.ImageConfig{Caption: config.CaptionConfig{}}}
+
+	imagePrompt := p.captionPrompt(false)
+	if !strings.Contains(imagePrompt, "普通聊天图片") || !strings.Contains(imagePrompt, "不是表情包") {
+		t.Fatalf("image prompt = %q", imagePrompt)
+	}
+	if strings.Contains(imagePrompt, "标签：") {
+		t.Fatalf("image prompt asks for sticker tags: %q", imagePrompt)
+	}
+
+	stickerPrompt := p.captionPrompt(true)
+	for _, want := range []string{"表情包", "定性：", "标签：", "3到5个"} {
+		if !strings.Contains(stickerPrompt, want) {
+			t.Fatalf("sticker prompt missing %q: %q", want, stickerPrompt)
+		}
+	}
+
+	p.cfg.Caption.Prompt = "自定义转述要求"
+	if got := p.captionPrompt(false); !strings.Contains(got, "自定义转述要求") || !strings.Contains(got, "不是表情包") {
+		t.Fatalf("custom image prompt = %q", got)
+	}
+	if got := p.captionPrompt(true); !strings.Contains(got, "自定义转述要求") || !strings.Contains(got, "标签") {
+		t.Fatalf("custom sticker prompt = %q", got)
+	}
+}
+
+func TestPipelineStickerCaptionUsesStickerPrompt(t *testing.T) {
+	buf := &bytes.Buffer{}
+	if err := png.Encode(buf, testImage()); err != nil {
+		t.Fatal(err)
+	}
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer imgSrv.Close()
+
+	prompts := make(chan string, 1)
+	vlmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		select {
+		case prompts <- string(body):
+		default:
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"定性：卖萌。标签：猫、无语、可爱。画面：一只猫盯着镜头。"},"finish_reason":"stop"}]}`))
+	}))
+	defer vlmSrv.Close()
+
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, _ := st.EnsureSession(ctx, model.ChatGroup, 1, "g")
+	msg := &model.Message{SessionID: s.ID, Role: "user",
+		Parts: []model.Part{{Type: model.PartImage, ImageID: "s1"}}}
+	if _, _, err := st.InsertMessageWithImages(ctx, msg, []model.ImageAsset{
+		{ID: "s1", SourceURL: imgSrv.URL + "/s.png", IsSticker: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.ImageConfig{
+		MaxBytes:        5 << 20,
+		DownloadTimeout: config.Duration(5 * time.Second),
+		Caption: config.CaptionConfig{
+			Enabled: true, Concurrency: 1, Retries: 0, VisionMaxEdge: 64,
+		},
+		Dedup: config.DedupConfig{PHashDistance: 10, DHashDistance: 12, Window: config.Duration(time.Hour), Candidates: 100},
+	}
+	client := llm.New(config.Endpoint{BaseURL: vlmSrv.URL, Model: "vlm", Timeout: config.Duration(5 * time.Second)}, nil)
+	p := New(st, cfg, t.TempDir(), client, nil)
+	p.Start(ctx)
+	defer p.Close()
+	p.EnqueueDownload("s1")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		a, _ := st.GetImage(ctx, "s1")
+		if a != nil && a.Status == model.ImageDone {
+			if a.Caption == "" {
+				t.Fatalf("caption empty: %#v", a)
+			}
+			select {
+			case body := <-prompts:
+				for _, want := range []string{"表情包", "定性", "标签"} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("vlm prompt missing %q: %s", want, body)
+					}
+				}
+				return
+			default:
+				t.Fatalf("vlm request was not captured: %#v", a)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	a, _ := st.GetImage(ctx, "s1")
+	t.Fatalf("timeout: %#v", a)
 }

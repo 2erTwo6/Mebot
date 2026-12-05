@@ -120,6 +120,7 @@ func Parse(ev *Event) (*Parsed, error) {
 				URL:       strings.TrimSpace(dataString(seg.Data, "url")),
 				File:      strings.TrimSpace(dataString(seg.Data, "file")),
 				Summary:   strings.TrimSpace(dataString(seg.Data, "summary")),
+				IsSticker: sticker,
 			})
 		case "at":
 			qq := dataInt64(seg.Data, "qq")

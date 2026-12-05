@@ -426,15 +426,22 @@ func recallOperatorLabel(m model.Message) string {
 	return who
 }
 
-// GroupImageText renders a group image as caption text only. Group models never
-// receive raw image bytes; when captioning is disabled or unavailable the image
-// degrades to a placeholder.
+// GroupImageText renders a group image as caption text only. Stickers keep
+// their type in the label so the model does not read an emoticon as a photo.
+// Group models never receive raw image bytes; when captioning is disabled or
+// unavailable the image degrades to a placeholder.
 func GroupImageText(id string, images map[string]model.ImageAsset) string {
 	a, ok := lookupImageAsset(images, id)
 	if !ok || a.Status != model.ImageDone {
 		return model.UnavailablePlaceholder
 	}
 	if caption := strings.TrimSpace(a.Caption); caption != "" {
+		// Structured captions may use line breaks; the transcript is one
+		// message per line, so keep the rendering on a single line.
+		caption = strings.Join(strings.Fields(caption), " ")
+		if a.IsSticker {
+			return "[表情包: " + caption + "]"
+		}
 		return "[图片: " + caption + "]"
 	}
 	return model.UnavailablePlaceholder
@@ -447,7 +454,9 @@ func lookupImageAsset(images map[string]model.ImageAsset, id string) (model.Imag
 	}
 	if a.CanonicalID != "" {
 		if canonical, found := images[a.CanonicalID]; found {
+			sticker := a.IsSticker || canonical.IsSticker
 			a = canonical
+			a.IsSticker = sticker
 		}
 	}
 	return a, true

@@ -230,12 +230,17 @@ type ImageAsset struct {
 	Width           int
 	Height          int
 	SizeBytes       int64
-	Caption         string
-	CaptionModel    string
-	Attempts        int
-	LastError       string
-	CreatedAt       int64
-	UpdatedAt       int64
+	// IsSticker marks an image segment that QQ reported as a sticker
+	// (sub_type=1, an "动画表情" summary or a non-empty emoji_id). Group
+	// stickers are captioned and rendered as [表情包: ...]; ordinary images
+	// stay [图片: ...].
+	IsSticker    bool
+	Caption      string
+	CaptionModel string
+	Attempts     int
+	LastError    string
+	CreatedAt    int64
+	UpdatedAt    int64
 }
 
 // Task states for private worker tasks. A task is running while a worker holds
@@ -352,4 +357,5 @@ type ImageRef struct {
 	URL       string
 	File      string
 	Summary   string
+	IsSticker bool
 }

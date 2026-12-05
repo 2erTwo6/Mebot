@@ -427,7 +427,7 @@ func (a *App) ingestMessage(ctx context.Context, p *onebot.Parsed, session *mode
 		if part.Type != model.PartImage || part.ImageID == "" {
 			continue
 		}
-		assets = append(assets, model.ImageAsset{ID: part.ImageID, SourceURL: ref.URL})
+		assets = append(assets, model.ImageAsset{ID: part.ImageID, SourceURL: ref.URL, IsSticker: ref.IsSticker})
 	}
 	senderID := p.SenderID
 	var platformID *int64

@@ -256,7 +256,7 @@ func (p *Pipeline) processDownload(id string) {
 	defer p.registryMu.Unlock()
 
 	if existing, err := p.store.GetImageBySHA(ctx, shaHex); err == nil && existing != nil && existing.ID != id {
-		_ = p.store.SetImageDuplicate(ctx, id, existing.ID)
+		_ = p.store.SetImageDuplicate(ctx, id, existing.ID, a.IsSticker)
 		if captionGroup {
 			switch {
 			case existing.Status == model.ImageFailed:
@@ -288,7 +288,7 @@ func (p *Pipeline) processDownload(id string) {
 	}
 	best, ok := p.findNearDuplicate(ctx, hash)
 	if ok {
-		_ = p.store.SetImageDuplicate(ctx, id, best.ID)
+		_ = p.store.SetImageDuplicate(ctx, id, best.ID, a.IsSticker)
 		return
 	}
 
@@ -512,7 +512,7 @@ func (p *Pipeline) processCaption(id string) {
 	attempts, _ := p.store.IncrementImageAttempts(ctx, id)
 	resp, err := p.vlm.Complete(ctx, llm.Request{
 		Messages: []llm.Message{
-			llm.UserWithImages(p.captionPrompt(), []string{llm.DataURL(mime, data)}),
+			llm.UserWithImages(p.captionPrompt(a.IsSticker), []string{llm.DataURL(mime, data)}),
 		},
 	})
 	if err != nil {
@@ -533,11 +533,27 @@ func (p *Pipeline) processCaption(id string) {
 	_ = p.store.SetImageCaption(ctx, id, caption, p.vlm.Model())
 }
 
-func (p *Pipeline) captionPrompt() string {
-	if strings.TrimSpace(p.cfg.Caption.Prompt) != "" {
-		return p.cfg.Caption.Prompt
+const (
+	defaultImageCaptionPrompt = "这是一张普通聊天图片，不是表情包。请用中文客观描述这张图片，保留图中可读文字，说明主体、场景和细节，不超过200字。"
+
+	defaultStickerCaptionPrompt = `这是一张 QQ 聊天表情包（贴纸/梗图），不是普通照片。请用中文输出一行转述，不要换行，总字数不超过200字，并按以下顺序写：
+定性：用一句话判断它的情绪和用途，例如搞笑吐槽、卖萌、嘲讽、无语、惊讶、庆祝、安慰或抽象。
+标签：给出3到5个简短标签，用顿号分隔，覆盖情绪、主体、梗或使用场景。
+画面：客观描述画面主体、可读文字和它表达的意思。
+不要编造看不清的内容；纯文字表情包就如实说明文字。`
+)
+
+func (p *Pipeline) captionPrompt(isSticker bool) string {
+	if custom := strings.TrimSpace(p.cfg.Caption.Prompt); custom != "" {
+		if isSticker {
+			return custom + "\n\n这次要转述的是 QQ 聊天表情包（贴纸/梗图），不是普通照片。请在转述中先给它定性，再给出3到5个简短标签，然后描述画面和文字。"
+		}
+		return custom + "\n\n这次要转述的是普通聊天图片，不是表情包。"
 	}
-	return "请用中文客观描述这张图片，保留图中可读文字，说明主体、场景和细节，不超过200字。"
+	if isSticker {
+		return defaultStickerCaptionPrompt
+	}
+	return defaultImageCaptionPrompt
 }
 
 func truncate(s string, n int) string {
