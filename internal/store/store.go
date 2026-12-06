@@ -299,7 +299,7 @@ func (s *Store) MaxMessageID(ctx context.Context, sessionID string) (int64, erro
 // Messages
 // ---------------------------------------------------------------------------
 
-const messageColumns = `id, session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace, recalled_at, recall_operator_id, recall_operator_name, recall_operator_role`
+const messageColumns = `id, session_id, role, sender_id, sender_name, sender_nickname, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace, recalled_at, recall_operator_id, recall_operator_name, recall_operator_role`
 
 func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 	var (
@@ -309,7 +309,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*model.Message, error) {
 		recallOperatorID sql.NullInt64
 		content          string
 	)
-	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName, &v.SenderRole,
+	err := row.Scan(&v.ID, &v.SessionID, &v.Role, &senderID, &v.SenderName, &v.SenderNickname, &v.SenderRole,
 		&content, &platformID, &v.EventTime, &v.CreatedAt, &v.Raw, &v.Reasoning, &v.ContextTrace, &v.RecalledAt,
 		&recallOperatorID, &v.RecallOperatorName, &v.RecallOperatorRole)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -359,15 +359,15 @@ func (s *Store) InsertMessageWithImages(ctx context.Context, msg *model.Message,
 	var res sql.Result
 	if msg.PlatformMessageID != nil {
 		res, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-			(session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderRole,
+			(session_id, role, sender_id, sender_name, sender_nickname, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderNickname, msg.SenderRole,
 			string(content), *msg.PlatformMessageID, msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	} else {
 		res, err = tx.ExecContext(ctx, `INSERT INTO messages
-			(session_id, role, sender_id, sender_name, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
-			VALUES(?,?,?,?,?,?,NULL,?,?,?,?,?)`,
-			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderRole,
+			(session_id, role, sender_id, sender_name, sender_nickname, sender_role, content, platform_message_id, event_time, created_at, raw, reasoning, context_trace)
+			VALUES(?,?,?,?,?,?,?,NULL,?,?,?,?,?)`,
+			msg.SessionID, msg.Role, nullableInt64(msg.SenderID), msg.SenderName, msg.SenderNickname, msg.SenderRole,
 			string(content), msg.EventTime, msg.CreatedAt, msg.Raw, msg.Reasoning, msg.ContextTrace)
 	}
 	if err != nil {

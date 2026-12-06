@@ -18,16 +18,19 @@ type Parsed struct {
 	PeerID     int64
 	SenderID   int64
 	SenderName string
-	SenderRole string
-	GroupName  string
-	MessageID  int64
-	TimeMS     int64
-	Parts      []model.Part
-	Images     []model.ImageRef
-	Files      []FileRef
-	Forwards   []ForwardRef
-	Text       string
-	IsSelfEcho bool
+	// SenderNickname is the sender's QQ account nickname. In groups it can
+	// differ from SenderName, which prefers the group card.
+	SenderNickname string
+	SenderRole     string
+	GroupName      string
+	MessageID      int64
+	TimeMS         int64
+	Parts          []model.Part
+	Images         []model.ImageRef
+	Files          []FileRef
+	Forwards       []ForwardRef
+	Text           string
+	IsSelfEcho     bool
 	// ForwardExpanded is set by the app after it successfully fetches at least
 	// one forwarded chat record.
 	ForwardExpanded bool
@@ -68,9 +71,10 @@ func Parse(ev *Event) (*Parsed, error) {
 		p.SenderID = int64(ev.UserID)
 		p.GroupName = ev.GroupName
 		p.SenderRole = model.NormalizeGroupRole(ev.Sender.Role)
+		p.SenderNickname = strings.TrimSpace(ev.Sender.Nickname)
 		p.SenderName = strings.TrimSpace(ev.Sender.Card)
 		if p.SenderName == "" {
-			p.SenderName = strings.TrimSpace(ev.Sender.Nickname)
+			p.SenderName = p.SenderNickname
 		}
 		if p.SenderID == 0 {
 			p.SenderID = int64(ev.Sender.UserID)
@@ -79,7 +83,8 @@ func Parse(ev *Event) (*Parsed, error) {
 		p.Kind = model.ChatPrivate
 		p.PeerID = int64(ev.UserID)
 		p.SenderID = int64(ev.UserID)
-		p.SenderName = strings.TrimSpace(ev.Sender.Nickname)
+		p.SenderNickname = strings.TrimSpace(ev.Sender.Nickname)
+		p.SenderName = p.SenderNickname
 		if p.SenderName == "" {
 			p.SenderName = strings.TrimSpace(ev.Sender.Card)
 		}

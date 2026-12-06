@@ -40,7 +40,8 @@ func TestParseGroupEvent(t *testing.T) {
 	if p.Kind != model.ChatGroup || p.PeerID != 123456 || p.SenderID != 42 {
 		t.Fatalf("parsed = %#v", p)
 	}
-	if p.SenderName != "小明同学" || p.GroupName != "测试群" || p.MessageID != -12345 {
+	if p.SenderName != "小明同学" || p.SenderNickname != "小明" ||
+		p.GroupName != "测试群" || p.MessageID != -12345 {
 		t.Fatalf("metadata = %#v", p)
 	}
 	if p.SenderRole != model.GroupRoleMember {

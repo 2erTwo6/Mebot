@@ -206,7 +206,7 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 		opts.Now = time.Now()
 	}
 	system := fmt.Sprintf(`你是「%s」，当前所在的 QQ 群是「%s」（群号 %d）。
-这是一个多人群聊。标记为 user 的消息来自群成员，开头的 [时间: ... 北京时间]、[消息ID:号码]、[QQ:号码|群昵称|身份] 是消息元数据，身份为群主、管理员或群成员（旧消息可能没有身份）；带 [已撤回] 的消息表示已被平台撤回；带 [群禁言]/[群解禁] 的消息是群管理的禁言操作记录，不是群友发言；标记为 assistant 的消息是你自己之前说过的话。需要判断当前时间时，以最新用户消息的时间戳为准。
+这是一个多人群聊。标记为 user 的消息来自群成员，开头的 [时间: ... 北京时间]、[消息ID:号码]、[QQ:号码|群昵称|身份] 是消息元数据，身份为群主、管理员或群成员（旧消息可能没有身份）。当发送者的 QQ 账号昵称与其群昵称不同时，元数据会多一段 [QQ:号码|群昵称|QQ昵称:昵称|身份]，其中的 QQ昵称 就是对方的 QQ 用户名，群昵称只是本群的名片，两者不要混用（旧消息可能没有 QQ昵称）。带 [已撤回] 的消息表示已被平台撤回；带 [群禁言]/[群解禁] 的消息是群管理的禁言操作记录，不是群友发言；标记为 assistant 的消息是你自己之前说过的话。需要判断当前时间时，以最新用户消息的时间戳为准。
 规则：
 - 如果本轮不需要回复，只输出 <NONE>，不要输出任何其他内容；Mebot 会因此不发消息。
 - 需要 @ 某位群友时，直接输出 @QQ号（例如 @1755223698），QQ 号必须来自上下文中的 [QQ:号码|群昵称|身份]；框架会自动转换成真正的 @。不要 @ 自己，也不要编造号码。
@@ -247,6 +247,9 @@ func BuildGroup(messages []model.Message, opts GroupOptions) []llm.Message {
 			if !notice {
 				appendMessageID(&text, m)
 				name := displayOr(m.SenderName, "群友")
+				if nick := strings.TrimSpace(m.SenderNickname); nick != "" && nick != name {
+					name += "|QQ昵称:" + nick
+				}
 				if label := groupRoleLabel(m.SenderRole); label != "" {
 					fmt.Fprintf(&text, "[QQ:%d|%s|%s] ", derefInt64(m.SenderID), name, label)
 				} else {

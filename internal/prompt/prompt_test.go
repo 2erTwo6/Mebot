@@ -637,6 +637,32 @@ func TestBuildGroupShowsSenderRole(t *testing.T) {
 	}
 }
 
+func TestBuildGroupShowsQQNickname(t *testing.T) {
+	msgs := []model.Message{
+		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明同学", SenderNickname: "小明",
+			SenderRole: model.GroupRoleAdmin,
+			Parts:      []model.Part{{Type: model.PartText, Text: "名片不同"}}},
+		{ID: 2, Role: "user", SenderID: strPtr(43), SenderName: "小红", SenderNickname: "小红",
+			Parts: []model.Part{{Type: model.PartText, Text: "名片相同"}}},
+		{ID: 3, Role: "user", SenderID: strPtr(44), SenderName: "小刚",
+			Parts: []model.Part{{Type: model.PartText, Text: "旧消息"}}},
+	}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if got := messageText(out[1]); !strings.Contains(got, "[QQ:42|小明同学|QQ昵称:小明|管理员]") {
+		t.Fatalf("nickname metadata = %q", got)
+	}
+	if got := messageText(out[2]); strings.Contains(got, "QQ昵称:") {
+		t.Fatalf("nickname equal to card should be omitted: %q", got)
+	}
+	if got := messageText(out[3]); strings.Contains(got, "QQ昵称:") {
+		t.Fatalf("empty nickname should be omitted: %q", got)
+	}
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "QQ昵称") {
+		t.Fatalf("system prompt missing nickname explanation: %q", system)
+	}
+}
+
 func TestBuildGroupAttributesRecallOperator(t *testing.T) {
 	msgs := []model.Message{
 		{ID: 1, Role: "user", SenderID: strPtr(42), SenderName: "小明", RecalledAt: 1,

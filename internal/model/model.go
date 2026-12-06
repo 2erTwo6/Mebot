@@ -105,6 +105,9 @@ type Message struct {
 	Role       string // "user" or "assistant"
 	SenderID   *int64
 	SenderName string
+	// SenderNickname is the sender's QQ account nickname at send time. In
+	// group chats it can differ from SenderName, which prefers the group card.
+	SenderNickname string
 	// SenderRole is the platform-reported group role at send time: "owner",
 	// "admin" or "member". It stays empty for private messages and old rows.
 	SenderRole        string

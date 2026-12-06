@@ -43,7 +43,7 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	ctx := context.Background()
 	s, _ := st.EnsureSession(ctx, model.ChatGroup, 7, "g")
 
-	m1 := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a",
+	m1 := &model.Message{SessionID: s.ID, Role: "user", SenderName: "a", SenderNickname: "a-nick",
 		Parts: []model.Part{{Type: model.PartText, Text: "hello"}}}
 	id1, inserted, err := st.InsertMessageWithImages(ctx, m1, nil)
 	if err != nil || !inserted {
@@ -69,6 +69,9 @@ func TestMessageInsertSnapshotClear(t *testing.T) {
 	}
 	if msgs[0].ID >= msgs[1].ID {
 		t.Fatal("messages not ascending")
+	}
+	if msgs[0].SenderNickname != "a-nick" || msgs[0].SenderName != "a" {
+		t.Fatalf("sender fields = %#v", msgs[0])
 	}
 	n, err := st.ClearSessionUpTo(ctx, s.ID, msgs[0].ID)
 	if err != nil || n != 1 {

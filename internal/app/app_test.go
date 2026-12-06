@@ -94,7 +94,7 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 		"time": time.Now().Unix(), "self_id": 999, "post_type": "message",
 		"message_type": "group", "sub_type": "normal",
 		"group_id": 123, "group_name": "测试群", "user_id": 42, "message_id": 1001,
-		"sender": map[string]any{"user_id": 42, "nickname": "owner"},
+		"sender": map[string]any{"user_id": 42, "nickname": "owner", "card": "群主小明"},
 		"message": []any{
 			map[string]any{"type": "at", "data": map[string]any{"qq": "999", "name": "Mebot"}},
 			map[string]any{"type": "text", "data": map[string]any{"text": " 你好"}},
@@ -136,15 +136,21 @@ func TestGroupMentionEndToEnd(t *testing.T) {
 		max, _ := st.MaxMessageID(ctx, s.ID)
 		msgs, _ := st.ListMessagesUpTo(ctx, s.ID, max, 20)
 		var hasUser, hasAssistant bool
-		for _, m := range msgs {
+		var userMsg *model.Message
+		for i := range msgs {
+			m := msgs[i]
 			if m.Role == "user" && strings.Contains(m.PlainText(), "你好") {
 				hasUser = true
+				userMsg = &msgs[i]
 			}
 			if m.Role == "assistant" && m.PlainText() == "你好呀" {
 				hasAssistant = true
 			}
 		}
 		if hasUser && hasAssistant {
+			if userMsg == nil || userMsg.SenderName != "群主小明" || userMsg.SenderNickname != "owner" {
+				t.Fatalf("stored sender = %#v", userMsg)
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
