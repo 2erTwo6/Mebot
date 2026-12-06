@@ -324,6 +324,10 @@ const (
 	TriggerWakePrefix TriggerReason = "wake_prefix"
 	TriggerKeyword    TriggerReason = "keyword"
 	TriggerManual     TriggerReason = "manual"
+	// TriggerPoke fires when someone pokes the bot. It is a direct trigger:
+	// the group model is asked to respond, but the trigger itself never points
+	// at a message id, so replies are not quoted.
+	TriggerPoke TriggerReason = "poke"
 	// TriggerProbability is the random per-message wake-up. The model is told
 	// to say something and must not answer <NONE>.
 	TriggerProbability TriggerReason = "probability"

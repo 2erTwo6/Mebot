@@ -71,15 +71,19 @@ type GroupMemberInfo struct {
 // Event is the subset of OneBot events Mebot understands. Raw is the original
 // JSON, retained for debugging and future re-parsing.
 type Event struct {
-	Time          int64          `json:"time"`
-	SelfID        Int64          `json:"self_id"`
-	PostType      string         `json:"post_type"`
-	MessageType   string         `json:"message_type"`
-	NoticeType    string         `json:"notice_type"`
-	SubType       string         `json:"sub_type"`
-	GroupID       Int64          `json:"group_id"`
-	GroupName     string         `json:"group_name"`
-	UserID        Int64          `json:"user_id"`
+	Time        int64  `json:"time"`
+	SelfID      Int64  `json:"self_id"`
+	PostType    string `json:"post_type"`
+	MessageType string `json:"message_type"`
+	NoticeType  string `json:"notice_type"`
+	SubType     string `json:"sub_type"`
+	GroupID     Int64  `json:"group_id"`
+	GroupName   string `json:"group_name"`
+	UserID      Int64  `json:"user_id"`
+	// SenderID identifies the member who performed a notice action such as a
+	// private poke. Group pokes use UserID for the actor instead.
+	SenderID      Int64          `json:"sender_id"`
+	TargetID      Int64          `json:"target_id"`
 	OperatorID    Int64          `json:"operator_id"`
 	MessageID     Int64          `json:"message_id"`
 	Message       []Segment      `json:"message"`
@@ -87,6 +91,12 @@ type Event struct {
 	Sender        Sender         `json:"sender"`
 	MetaEventType string         `json:"meta_event_type"`
 	Status        map[string]any `json:"status"`
+	// Action, Suffix and ActionImgURL are SnowLuma extensions carried by poke
+	// notices: the action verb ("拍了拍"), the target's custom suffix text and
+	// an optional image URL for the action.
+	Action       string `json:"action"`
+	Suffix       string `json:"suffix"`
+	ActionImgURL string `json:"action_img_url"`
 	// Duration is the group_ban length in seconds; 0 means lift_ban.
 	Duration Int64 `json:"duration"`
 

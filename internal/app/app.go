@@ -115,7 +115,8 @@ func (a *App) handleEvent(ctx context.Context, ev *onebot.Event) {
 
 // handleNotice applies state-changing platform notices. Recalls are kept in
 // history and annotated rather than deleting the original message; group mutes
-// become context-only notices that never wake the model.
+// become context-only notices that never wake the model. Pokes are recorded as
+// user messages, and only a poke aimed at the bot submits a trigger.
 func (a *App) handleNotice(ctx context.Context, ev *onebot.Event) {
 	switch ev.NoticeType {
 	case "group_recall":
@@ -124,6 +125,10 @@ func (a *App) handleNotice(ctx context.Context, ev *onebot.Event) {
 		a.handleFriendRecall(ctx, ev)
 	case "group_ban":
 		a.handleGroupBan(ctx, ev)
+	case "notify":
+		if ev.SubType == "poke" {
+			a.handlePoke(ctx, ev)
+		}
 	}
 }
 

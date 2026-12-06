@@ -173,7 +173,7 @@ func (a *App) enrichMuteNotice(ctx context.Context, sessionID string, messageID,
 func (a *App) lookupGroupMember(ctx context.Context, groupID, userID int64) (name, role string) {
 	info, err := a.getGroupMemberInfo(ctx, groupID, userID)
 	if err != nil {
-		a.log.Warn("resolve group mute member", "group_id", groupID, "user_id", userID, "err", err)
+		a.log.Warn("resolve group member", "group_id", groupID, "user_id", userID, "err", err)
 		return "", ""
 	}
 	if info == nil {
