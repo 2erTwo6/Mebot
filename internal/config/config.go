@@ -107,6 +107,9 @@ type ReplyConfig struct {
 	Quote    bool     `yaml:"quote"`
 	AtSender bool     `yaml:"at_sender"`
 	Cooldown Duration `yaml:"cooldown"`
+	// Segment splits one group reply into several QQ messages at blank lines
+	// (Markdown paragraph breaks) and sends them with a short random pause.
+	Segment bool `yaml:"segment"`
 }
 
 // ProactiveConfig controls the two unprompted group reply mechanisms.

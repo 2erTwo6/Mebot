@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,9 @@ type Engine struct {
 	mute        *muteTracker
 	nowTime     func() time.Time
 	randomFloat func() float64
+	// sleep pauses between split segments. It reports false when the engine
+	// shuts down before the pause ends; tests replace it to stay fast.
+	sleep func(context.Context, time.Duration) bool
 
 	mu      sync.Mutex
 	workers map[string]*groupWorker
@@ -67,6 +71,15 @@ const (
 	groupImageWaitTimeout  = 60 * time.Second
 	groupImagePollInterval = 100 * time.Millisecond
 )
+
+// Segment replies are separated by a random pause in this range so a split
+// answer reads like several natural chat lines rather than one burst.
+const (
+	segmentMinPause = 1500 * time.Millisecond
+	segmentMaxPause = 3500 * time.Millisecond
+)
+
+var reParagraphBreak = regexp.MustCompile(`\n[ \t]*\n+`)
 
 type groupWorker struct {
 	engine    *Engine
@@ -97,8 +110,24 @@ func New(st *store.Store, cfg *config.Config, client *llm.Client, api Sender, lo
 		mute:        newMuteTracker(),
 		nowTime:     time.Now,
 		randomFloat: rand.Float64,
+		sleep:       sleepCtx,
 		workers:     make(map[string]*groupWorker),
 		amnesia:     make(map[string]*amnesiaState),
+	}
+}
+
+// sleepCtx waits for d unless ctx is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -462,6 +491,7 @@ func (w *groupWorker) reply(t *model.Trigger) {
 		Images:    images,
 		Quotes:    quotes,
 		WebSearch: w.engine.search != nil,
+		Segment:   w.engine.cfg.Groups.Reply.Segment,
 	})
 	var tools []llm.Tool
 	if w.engine.search != nil {
@@ -730,32 +760,92 @@ func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextT
 	if metadataID != 0 && explicitQuoteID == 0 && w.groupMessageExists(metadataID) {
 		explicitQuoteID = metadataID
 	}
-	if strings.TrimSpace(display) == "" {
+	display = strings.TrimSpace(display)
+	if display == "" {
 		return true
 	}
 
+	// Segment mode sends every Markdown paragraph as its own QQ message. A
+	// single paragraph keeps the original one-message behavior.
+	segments := []string{display}
+	if w.engine.cfg.Groups.Reply.Segment {
+		if parts := splitParagraphs(display); len(parts) > 1 {
+			segments = parts
+		}
+	}
+	firstPlatformID, ok := w.sendSegments(segments, t, explicitQuoteID)
+	if !ok {
+		return false
+	}
+	// Store the original Markdown so the model's own history keeps the rich
+	// form, while QQ only ever sees the cleaned text. A segmented reply stays
+	// one assistant message and keeps the first platform message id.
+	w.persistGroupAssistant(text, t, amnesia, contextTrace, firstPlatformID)
+	return true
+}
+
+// splitParagraphs splits display text at blank lines (two or more newlines,
+// optionally separated by spaces or tabs), trimming each paragraph.
+func splitParagraphs(text string) []string {
+	parts := reParagraphBreak.Split(text, -1)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// segmentPause returns the randomized pause between two split messages.
+func (w *groupWorker) segmentPause() time.Duration {
+	spread := segmentMaxPause - segmentMinPause
+	return segmentMinPause + time.Duration(w.engine.randomFloat()*float64(spread))
+}
+
+// sendSegments delivers the paragraphs in order. Quote and @ decorations are
+// attached to the first message only, and later messages wait for a random
+// 1.5-3.5s pause. It returns the first platform message id and whether every
+// segment was sent.
+func (w *groupWorker) sendSegments(segments []string, t *model.Trigger, explicitQuoteID int64) (*int64, bool) {
 	var firstPlatformID *int64
+	for i, display := range segments {
+		if i > 0 && !w.engine.sleep(w.engine.ctx, w.segmentPause()) {
+			return firstPlatformID, false
+		}
+		msgID, err := w.sendSegment(display, t, explicitQuoteID, i == 0)
+		if err != nil {
+			w.engine.log.Error("send group reply failed", "group_id", w.groupID, "segment", i+1, "err", err)
+			return firstPlatformID, false
+		}
+		if i == 0 && msgID != 0 {
+			mid := msgID
+			firstPlatformID = &mid
+		}
+		// Any successful bot message refreshes the scenario window, including
+		// repeats, command output and proactive replies.
+		w.engine.MarkBotSpoke(w.groupID)
+	}
+	return firstPlatformID, true
+}
+
+// sendSegment sends exactly one QQ message. Long paragraphs still use the
+// merged-forward path; only the first paragraph carries the reply quote and
+// the optional at-sender decoration.
+func (w *groupWorker) sendSegment(display string, t *model.Trigger, explicitQuoteID int64, first bool) (int64, error) {
 	if onebot.ShouldForwardText(display) {
 		forwarder, ok := w.engine.api.(groupForwardSender)
 		if !ok {
-			w.engine.log.Error("send group forward failed", "group_id", w.groupID, "err", "sender does not support merged forward")
-			return false
+			return 0, fmt.Errorf("sender does not support merged forward")
 		}
 		content := parseMentionSegments(display)
 		if len(content) == 0 {
 			content = []onebot.Segment{onebot.Text(display)}
 		}
-		msgID, err := forwarder.SendGroupForward(w.engine.ctx, w.groupID, w.engine.cfg.BotName, content)
-		if err != nil {
-			w.engine.log.Error("send group forward failed", "group_id", w.groupID, "err", err)
-			return false
-		}
-		if msgID != 0 {
-			mid := msgID
-			firstPlatformID = &mid
-		}
-	} else {
-		segments := make([]onebot.Segment, 0, 3)
+		return forwarder.SendGroupForward(w.engine.ctx, w.groupID, w.engine.cfg.BotName, content)
+	}
+	segments := make([]onebot.Segment, 0, 3)
+	if first {
 		// An explicit model-chosen quote takes precedence over the automatic
 		// "reply to trigger" behavior.
 		quoteID := int64(0)
@@ -770,24 +860,9 @@ func (w *groupWorker) send(text string, t *model.Trigger, amnesia bool, contextT
 		if w.engine.cfg.Groups.Reply.AtSender && t.SenderID != 0 {
 			segments = append(segments, onebot.At(t.SenderID), onebot.Text(" "))
 		}
-		segments = append(segments, parseMentionSegments(display)...)
-		msgID, err := w.engine.api.SendGroup(w.engine.ctx, w.groupID, segments)
-		if err != nil {
-			w.engine.log.Error("send group reply failed", "group_id", w.groupID, "err", err)
-			return false
-		}
-		if msgID != 0 {
-			mid := msgID
-			firstPlatformID = &mid
-		}
 	}
-	// Any successful bot message refreshes the scenario window, including
-	// repeats, command output and proactive replies.
-	w.engine.MarkBotSpoke(w.groupID)
-	// Store the original Markdown so the model's own history keeps the rich
-	// form, while QQ only ever sees the cleaned text.
-	w.persistGroupAssistant(text, t, amnesia, contextTrace, firstPlatformID)
-	return true
+	segments = append(segments, parseMentionSegments(display)...)
+	return w.engine.api.SendGroup(w.engine.ctx, w.groupID, segments)
 }
 
 func (w *groupWorker) persistGroupAssistant(text string, t *model.Trigger, amnesia bool, contextTrace string, platformMessageID *int64) {

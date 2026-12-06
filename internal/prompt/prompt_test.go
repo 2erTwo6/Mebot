@@ -375,6 +375,20 @@ func TestBuildGroupWebSearchInstruction(t *testing.T) {
 	}
 }
 
+func TestBuildGroupSegmentInstruction(t *testing.T) {
+	msgs := []model.Message{{ID: 1, Role: "user", SenderID: strPtr(1), SenderName: "a",
+		Parts: []model.Part{{Type: model.PartText, Text: "在吗"}}}}
+	out := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1, Segment: true})
+	system, _ := out[0].Content.(string)
+	if !strings.Contains(system, "分段发送已开启") || !strings.Contains(system, "空行") {
+		t.Fatalf("system missing segment instruction: %q", system)
+	}
+	without := BuildGroup(msgs, GroupOptions{BotName: "B", GroupID: 1})
+	if strings.Contains(without[0].Content.(string), "分段发送已开启") {
+		t.Fatal("segment instruction leaked when disabled")
+	}
+}
+
 func TestBuildPrivateNeverUsesCaptions(t *testing.T) {
 	dir := t.TempDir()
 	imgPath := filepath.Join(dir, "x.jpg")

@@ -21,6 +21,7 @@ groups:
   allow: [67890]
   reply:
     cooldown: 2s
+    segment: true
 llm:
   group:
     base_url: https://example.com/v1
@@ -63,6 +64,9 @@ func TestLoadExpandsEnvAndResolvesPaths(t *testing.T) {
 	if cfg.Groups.Reply.Cooldown.D().Seconds() != 2 {
 		t.Fatalf("cooldown = %v", cfg.Groups.Reply.Cooldown)
 	}
+	if !cfg.Groups.Reply.Segment {
+		t.Fatal("segment did not parse")
+	}
 	if !cfg.Groups.Proactive.Probability.Enabled || cfg.Groups.Proactive.Probability.Threshold != 0.005 {
 		t.Fatalf("probability defaults = %#v", cfg.Groups.Proactive.Probability)
 	}
@@ -91,8 +95,8 @@ func TestProactiveConfigOverridesAndValidation(t *testing.T) {
 	t.Setenv("TEST_ONEBOT_TOKEN", "tok")
 	t.Setenv("TEST_LLM_KEY", "key")
 	override := strings.Replace(minimalYAML,
-		"  reply:\n    cooldown: 2s",
-		"  reply:\n    cooldown: 2s\n"+
+		"  reply:\n    cooldown: 2s\n    segment: true",
+		"  reply:\n    cooldown: 2s\n    segment: true\n"+
 			"  proactive:\n"+
 			"    probability:\n"+
 			"      enabled: false\n"+
