@@ -192,7 +192,7 @@ func TestExampleConfigPresetsOwnerPersona(t *testing.T) {
 	if !strings.Contains(cfg.Persona, want) {
 		t.Fatalf("example persona should preset the owner line %q, got %q", want, cfg.Persona)
 	}
-	for _, rule := range []string{"本座", "ご主人様", "1～4 句", "颜文字", "句末本该是「。」的一律不写出来", "只依据上下文回答", "不冒充其他群成员"} {
+	for _, rule := range []string{"本座", "吾辈", "ご主人様", "1～4 句", "颜文字", "句末本该是「。」的一律不写出来", "只依据上下文回答", "不冒充其他群成员"} {
 		if !strings.Contains(cfg.Persona, rule) {
 			t.Fatalf("example persona should preset the reply style rule %q, got %q", rule, cfg.Persona)
 		}
