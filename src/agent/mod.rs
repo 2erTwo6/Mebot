@@ -71,13 +71,13 @@ pub(crate) struct DispatchOptions {
     pub report_at: i64,
 }
 
-struct InterjectState {
+struct WorkerInbox {
     queue: VecDeque<String>,
     accepting: bool,
 }
 
-enum InterjectError {
-    Inactive,
+enum InboxError {
+    Closed,
     Full,
 }
 
@@ -88,8 +88,8 @@ pub(crate) struct TaskRun {
     pub workspace: PathBuf,
     pub run_id: Mutex<String>,
     pub ctx: Mutex<Option<CancellationToken>>,
-    interject: Mutex<InterjectState>,
-    interject_notify: Notify,
+    inbox: Mutex<WorkerInbox>,
+    message_notify: Notify,
     done_tx: watch::Sender<bool>,
 }
 
@@ -102,11 +102,11 @@ impl TaskRun {
             workspace,
             run_id: Mutex::new(String::new()),
             ctx: Mutex::new(None),
-            interject: Mutex::new(InterjectState {
+            inbox: Mutex::new(WorkerInbox {
                 queue: VecDeque::new(),
                 accepting: true,
             }),
-            interject_notify: Notify::new(),
+            message_notify: Notify::new(),
             done_tx,
         }
     }
@@ -127,28 +127,28 @@ impl TaskRun {
         self.ctx.lock().unwrap().clone()
     }
 
-    fn push_interject(&self, message: String) -> std::result::Result<(), InterjectError> {
-        let mut state = self.interject.lock().unwrap();
+    fn enqueue_message(&self, message: String) -> std::result::Result<(), InboxError> {
+        let mut state = self.inbox.lock().unwrap();
         if !state.accepting {
-            return Err(InterjectError::Inactive);
+            return Err(InboxError::Closed);
         }
         if state.queue.len() >= 16 {
-            return Err(InterjectError::Full);
+            return Err(InboxError::Full);
         }
         state.queue.push_back(message);
         drop(state);
-        self.interject_notify.notify_one();
+        self.message_notify.notify_one();
         Ok(())
     }
 
-    pub fn drain_interject(&self) -> Vec<String> {
-        let mut state = self.interject.lock().unwrap();
+    pub fn drain_messages(&self) -> Vec<String> {
+        let mut state = self.inbox.lock().unwrap();
         state.queue.drain(..).collect()
     }
 
-    /// 若没有待处理插话则原子关闭接收闸门；否则取出全部插话。
-    fn finish_interject_loop_either_drains(&self) -> (Vec<String>, bool) {
-        let mut state = self.interject.lock().unwrap();
+    /// 若没有待处理消息则原子关闭接收闸门；否则取出全部消息。
+    fn drain_or_close_inbox(&self) -> (Vec<String>, bool) {
+        let mut state = self.inbox.lock().unwrap();
         if !state.queue.is_empty() {
             return (state.queue.drain(..).collect(), false);
         }
@@ -156,8 +156,8 @@ impl TaskRun {
         (Vec::new(), true)
     }
 
-    fn stop_interject(&self) {
-        self.interject.lock().unwrap().accepting = false;
+    fn close_inbox(&self) {
+        self.inbox.lock().unwrap().accepting = false;
     }
 
     fn mark_done(&self) {
@@ -436,7 +436,7 @@ impl Manager {
         let mut created = task.clone();
         if let Err(e) = self.store.create_task(&mut created) {
             self.runs.lock().unwrap().remove(&task.id);
-            tr.stop_interject();
+            tr.close_inbox();
             tr.mark_done();
             return Err(e.to_string());
         }
@@ -457,14 +457,14 @@ impl Manager {
 
     fn finish_run(&self, tr: &TaskRun) {
         let task_id = tr.task_id();
-        tr.stop_interject();
+        tr.close_inbox();
         self.runs.lock().unwrap().remove(&task_id);
         tr.mark_done();
     }
 
     pub(crate) fn cleanup_failed_run(&self, tr: &Arc<TaskRun>) {
         self.runs.lock().unwrap().remove(&tr.task_id());
-        tr.stop_interject();
+        tr.close_inbox();
         tr.mark_done();
     }
 
@@ -528,7 +528,7 @@ impl Manager {
             h.abort();
         }
         let (status, err_text) = match run_err {
-            None => (model::TASK_FINISHED, String::new()),
+            None => (model::TASK_INACTIVE, String::new()),
             Some(e) => (model::TASK_ABNORMAL, e),
         };
         self.close_task_with_run(
@@ -567,7 +567,7 @@ impl Manager {
     ) {
         let task_id = tr.task_id();
         let result_text =
-            if text.trim().is_empty() && status == model::TASK_FINISHED && err_text.is_empty() {
+            if text.trim().is_empty() && status == model::TASK_INACTIVE && err_text.is_empty() {
                 "任务结束，但没有返回报告。".to_string()
             } else {
                 text.to_string()
@@ -666,8 +666,8 @@ impl Manager {
         Ok(())
     }
 
-    /// 给后台任务传话。运行中立即入队；已结束则带原 transcript 和工作区续跑。
-    pub async fn interject(
+    /// 给后台任务传话。运行中立即入队；空闲则带原 transcript 和工作区续跑。
+    pub async fn send_message_worker(
         self: &Arc<Self>,
         session_id: &str,
         task_id: &str,
@@ -675,7 +675,7 @@ impl Manager {
     ) -> std::result::Result<(), String> {
         let message = message.trim().to_string();
         if message.is_empty() {
-            return Err("插话不能为空".to_string());
+            return Err("消息不能为空".to_string());
         }
         let Some(t) = self.store.get_task(task_id).map_err(|e| e.to_string())? else {
             return Err("任务不存在".to_string());
@@ -688,10 +688,10 @@ impl Manager {
             let Some(tr) = tr else {
                 break;
             };
-            match tr.push_interject(message.clone()) {
+            match tr.enqueue_message(message.clone()) {
                 Ok(()) => return Ok(()),
-                Err(InterjectError::Full) => return Err("插话队列已满，稍后再试".to_string()),
-                Err(InterjectError::Inactive) => {
+                Err(InboxError::Full) => return Err("消息队列已满，稍后再试".to_string()),
+                Err(InboxError::Closed) => {
                     let mut done = tr.done_subscribe();
                     if *done.borrow() {
                         continue;
@@ -714,9 +714,9 @@ impl Manager {
             return Err("任务不存在".to_string());
         }
         match fresh.status.as_str() {
-            model::TASK_FINISHED | model::TASK_ABNORMAL => self.resume_task(fresh, &message).await,
+            model::TASK_INACTIVE | model::TASK_ABNORMAL => self.resume_task(fresh, &message).await,
             model::TASK_RUNNING => Err("任务正在收尾，请稍后再试".to_string()),
-            _ => Err(format!("任务状态为 {}，无法插话", fresh.status)),
+            _ => Err(format!("任务状态为 {}，无法发送消息", fresh.status)),
         }
     }
 
@@ -734,8 +734,8 @@ impl Manager {
             if fresh.session_id != task.session_id {
                 return Err("任务不存在".to_string());
             }
-            if fresh.status != model::TASK_ABNORMAL && fresh.status != model::TASK_FINISHED {
-                return Err("任务状态已变化，无法插话".to_string());
+            if fresh.status != model::TASK_ABNORMAL && fresh.status != model::TASK_INACTIVE {
+                return Err("任务状态已变化，无法发送消息".to_string());
             }
             task = fresh;
             Some(guard)
@@ -750,14 +750,17 @@ impl Manager {
             let runs = self.runs.lock().unwrap();
             if let Some(existing) = runs.get(&task.id).cloned() {
                 drop(runs);
-                return match existing.push_interject(message.to_string()) {
+                return match existing.enqueue_message(message.to_string()) {
                     Ok(()) => Ok(()),
                     Err(_) => Err("任务正在收尾，请稍后再试".to_string()),
                 };
             }
             if runs.len() >= self.cfg.agent.max_parallel_tasks as usize {
                 let n = runs.len();
-                return Err(format!("后台任务已满（{} 个在跑），等一个结束再插话", n));
+                return Err(format!(
+                    "后台任务已满（{} 个在跑），等一个结束再发送消息",
+                    n
+                ));
             }
         }
         let workspace = self.cfg.agent.workspace.join(&task.id);
@@ -774,7 +777,7 @@ impl Manager {
                 return Err(e.to_string());
             }
         };
-        task_messages.push(crate::llm::user_text(format!("[前台插话]\n{}", message)));
+        task_messages.push(crate::llm::user_text(format!("[前台消息]\n{}", message)));
         if let Err(e) = self.store.resume_task(&task.id) {
             self.cleanup_failed_run(&tr);
             return Err(e.to_string());
@@ -903,6 +906,6 @@ pub(crate) fn status_word(status: &str) -> &'static str {
     match status {
         model::TASK_RUNNING => "进行中",
         model::TASK_ABNORMAL => "异常退出",
-        _ => "已结束",
+        _ => "空闲",
     }
 }

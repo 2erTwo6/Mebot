@@ -35,6 +35,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         13,
         include_str!("../migrations/013_message_sender_nickname.sql"),
     ),
+    (14, include_str!("../migrations/014_task_inactive.sql")),
 ];
 
 /// 单进程单写连接的 SQLite 仓库。
@@ -822,7 +823,7 @@ impl Store {
         Ok(())
     }
 
-    /// 重新打开已结束的任务，保留 transcript 与工作区。
+    /// 恢复空闲的 worker，保留 transcript 与工作区。
     pub fn resume_task(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(

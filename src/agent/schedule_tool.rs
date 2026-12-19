@@ -1,4 +1,4 @@
-//! 前台 schedule_task 工具：增删改查定时任务。
+//! 前台 schedule_worker 工具：增删改查定时任务。
 
 use super::*;
 use crate::model::ScheduledTask;

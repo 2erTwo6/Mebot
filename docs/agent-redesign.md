@@ -6,7 +6,7 @@ bash / read_image / ask 三个工具。
 ## 目标
 
 - 用户只跟前台说话；后台在独立上下文干活，拿不到聊天历史，也没有 QQ 发送能力。
-- 前台能看文件、能交付文件、能通过插话要求 worker 停止或恢复操作，不再只会派活。
+- 前台能看文件、能交付文件、能发送消息要求 worker 停止或恢复操作，不再只会派活。
 - 复杂度优先：没有排队状态、没有 git 快照、没有持久化问答状态。
 
 ## 数据模型
@@ -24,12 +24,12 @@ bash / read_image / ask 三个工具。
 ## 任务状态机
 
 ```
-dispatch ──▶ running ──┬── worker 正常结束 ───────────▶ finished
+dispatch ──▶ running ──┬── worker 正常结束 ───────────▶ inactive
                        ├── LLM/API 错误 ──────────────▶ abnormal
                        └── Mebot 进程异常退出 ────────▶ abnormal（重启时对账）
 ```
 
-- 只有三种状态：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。
+- 只有三种状态：`running`（进行中）、`inactive`（空闲）、`abnormal`（异常退出）。
 - 没有 `queued`：5 个槽位（`agent.max_parallel_tasks`）满时 `dispatch` 直接报忙。
 - 没有单独的"成功/失败"状态：失败写在 `error`，最终报告写在 `result`。
 - 每一步 assistant 消息、工具调用和工具结果都会立即更新 `agent_runs.transcript`。
@@ -43,9 +43,9 @@ dispatch ──▶ running ──┬── worker 正常结束 ─────�
 | `send_file` | 复制到 outbox，再按类型走图片/视频消息或 `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
 | `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
-| `interject` | 给运行中或已结束的任务传话；运行中直接送达，已结束则带原 transcript/工作区重新拉起。催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
+| `send_message_worker` | 给运行中或空闲的任务传话；运行中在下一步接收，空闲时沿用原 transcript 和工作区开启新一轮执行。催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
-| `schedule_task` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
+| `schedule_worker` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
 
 ## 后台工具
 
@@ -75,7 +75,7 @@ worker 追加提示词要求最终报告给出最终产物的绝对路径（一�
 
 ### 定时任务
 
-1. 前台调 `schedule_task(action=add, repeat, time/at/every, report_after)` 创建规则。
+1. 长期稳定的自动化优先由前台 `dispatch` 给 worker 独立部署，异常时可通过 Webhook 请求协助。需要 AI 判断或不值得单独开发的短期低频任务，前台可调 `schedule_worker(action=add, repeat, time/at/every, report_after)` 创建规则。
 2. 调度循环每 15 秒查询 `scheduled_tasks.next_run_at`；到期后按普通 `dispatch` 拉起 worker，并在任务上记录 `schedule_id`、`scheduled_for`、`report_at`。
 3. worker 完成后，如果 `report_at` 还没到，结果只落库、不通知前台；到点后调度循环把 `[定时任务]` 通知送入前台队列。若任务超过 `report_at` 才完成，则完成时立即通知。
 4. 通知成功入队后才写 `reported_at`；重启或前台队列满时会在下一轮重试。
@@ -100,8 +100,8 @@ worker 追加提示词要求最终报告给出最终产物的绝对路径（一�
 2. Manager 检查槽位，写 `tasks`（running），启动 goroutine。
 3. worker 上下文只有「固定系统提示 + 任务提示词 + 追加提示词」，后两者是连续两条 user 消息；工具循环不限轮数（`agent.max_steps: 0`），只受任务超时约束。
 4. 结束时写 `result` / `error` / `artifacts` / transcript，槽位释放。
-5. 给前台发 `[系统通知] [任务已结束] ...`，前台决定回复或 `send_file`。
-6. 对已结束任务调用 `interject` 时，把任务重新置为 running，读取最新 transcript，追加 `[前台插话]` 后启动新的 agent run；同一任务、同一工作区、同一上下文，完成后再次发结束通知。
+5. 给前台发 `[系统通知] [任务空闲] ...`，前台决定回复或 `send_file`。
+6. 对空闲任务调用 `send_message_worker` 时，把任务重新置为 running，读取最新 transcript，追加 `[前台消息]` 后启动新的 agent run；同一任务、同一工作区、同一上下文，完成后再次发结束通知。
 
 ### 询问
 
@@ -136,7 +136,7 @@ worker 追加提示词要求最终报告给出最终产物的绝对路径（一�
 - 前台：岗位说明 + 派活提示词模板（软约束）+ 运行中任务/待回答询问摘要 + 当前时间。前台无权质疑 worker 返回的信息真假，也不自行辟谣；需要核实时派新任务查证。
 - 后台：系统提示固定为 `You are a helpful software engineer assistant.`；第二条 user 消息先注入写死在代码里的任务说明（工作目录、工具清单（开启联网时追加 `web_search` / `web_extract`）、报告要求、代理提示和任务标题，`%s` 依次填充），随后可选注入 `agent.append_prompt`（用户额外要求，原样、默认空，包在 `<user-global-instructions>` 里），最后是框架生成的 `<skills>` 列表（名字 + 描述）。任务说明和技能列表都不受配置影响；worker 需要时自行读取对应的 `SKILL.md`。
 - 群聊：开启联网时在系统提示末尾追加联网工具说明；群聊最多 4 轮工具调用，之后强制直接回答，工具轨迹不入库。
-- 通知：`[任务已结束]`、`[任务询问]`、`[异常任务]` 三种，作为 user 消息追加在历史之后。
+- 通知：`[任务空闲]`、`[任务询问]`、`[异常任务]` 三种，作为 user 消息追加在历史之后。
 
 ## 配置
 

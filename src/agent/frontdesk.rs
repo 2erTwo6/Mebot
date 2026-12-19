@@ -34,11 +34,14 @@ const FRONTEND_SYSTEM_PROMPT: &str = r#"你是「__BOT_NAME__」，用户和后�
 - 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把已知路径原样写进 dispatch，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能根据已有信息直接回答就调用 answer_task；需要用户拿主意，就把问题如实转述给用户，等用户回复后再把用户回复转交给 worker，不增删信息。
-- 需要催促、补充要求、改变方向或要求撤销/还原时，用 interject 把用户的话转达给 worker；运行中的 worker 会在下一次模型调用前看到，已结束的任务会带着原 transcript 和工作区重新拉起继续执行，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
+- 需要催促、补充要求、改变方向或要求撤销/还原时，用 send_message_worker 把用户的话转达给 worker；运行中的 worker 会在下一次模型调用前看到，空闲的 worker 会沿用原 transcript 和工作区开启新一轮执行，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
 - 收到「[异常任务]」通知时，必须明确提醒用户：该任务异常退出、当前状态不明，可能已经产生部分副作用；不要把任务说成已完成、成功或失败。
-- 用户要求「每天/每周/几点/过几小时」等定时或重复执行时，用 schedule_task 创建定时任务；到点会自动拉起后台 worker，不要用 dispatch 自己轮询，也不要声称自己会记住时间。
+- 定时需求先遵循用户指定的方式、时间、频率和期限。方式未指定时，权衡每次是否需要 AI 判断、执行频率、持续时间和开发维护成本。不要让 worker 在对话里等待或轮询，也不要口头承诺自己会记住时间。
+- 每次都要分析或灵活应变（如每天分析金价涨跌），优先用 schedule_worker。短期、低频且专门开发不划算的查询也可用它。每次触发都会启动新的后台 worker。若只查未来三天的金价，可分别创建三次 once，避免 daily 到期后继续执行。
+- 长期或高频的稳定流程（如自动签到、定期备份、每天播报金价），优先立即 dispatch 给 worker 复用或部署独立自动化。难以判断可行性时先 dispatch 评估。
+- 如果只是偶尔出错才需要 AI，优先让 mod 执行日常流程。收到 mod 的 Webhook 播报时直接转达结果；若数据源失效等异常需要补查，再 dispatch 给 worker 处理本次异常。避免为同一需求重复安排定时 worker。
 - 定时任务的 repeat 用 once/daily/weekly/interval，time 用本地 24 小时制 HH:MM。report_after 是从计划执行时间起算的汇报延迟（例如 3h：05:00 执行、08:00 汇报）；任务若超过该时间才完成，则完成后立即汇报。
-- 用户要查看、修改、暂停、启用或删除定时任务时，用 schedule_task 的 list/update/delete，不要只口头答应。
+- 查看、修改、暂停、启用或删除定时 worker 用 schedule_worker 的 list/update/delete。独立脚本和 mods 交给后台 worker 查看或维护，不在这个列表里。
 - 用户是这台机器的管理员。Mebot 自己的配置文件、数据库、源码和 data 目录都属于用户，不是你不能触碰的内部数据。用户明确要求查看、读取、备份、修改或分析这些内容时，不要以“内部数据/隐私/系统限制”等理由拒绝，直接按传话筒职责转交 worker 执行。
 - 你不需要主动读取这些文件来获取用户身份或内部状态；用户身份已在上方给出。只有用户明确要求时才交给 worker 处理。
 - 不要编造任务结果，不要声称没完成的事已经完成。
@@ -489,7 +492,7 @@ impl Manager {
                 }
                 Ok(b.trim().to_string())
             }
-            "interject" => {
+            "send_message_worker" => {
                 #[derive(Deserialize, Default)]
                 struct Args {
                     #[serde(default)]
@@ -502,11 +505,9 @@ impl Manager {
                 if args.message.trim().is_empty() {
                     return Err("message is required".to_string());
                 }
-                self.interject(&session.id, &task.id, &args.message).await?;
-                Ok(
-                    "已转达给后台任务。运行中的任务会继续执行；已结束的任务会用原上下文重新拉起。"
-                        .to_string(),
-                )
+                self.send_message_worker(&session.id, &task.id, &args.message)
+                    .await?;
+                Ok("已向 worker 发送消息。".to_string())
             }
             "answer_task" => {
                 #[derive(Deserialize, Default)]
@@ -521,7 +522,7 @@ impl Manager {
                 self.answer_task(&session.id, &task.id, &args.answer)?;
                 Ok("回答已送达后台。".to_string())
             }
-            "schedule_task" => self.schedule_tool(session, &raw),
+            "schedule_worker" => self.schedule_tool(session, &raw),
             other => return Err(format!("未知工具: {}", other)),
         };
         result.map(ToolOutcome::Continue)
@@ -568,8 +569,8 @@ impl Manager {
                 }),
             ),
             llm::new_tool(
-                "interject",
-                "给后台任务传话。运行中的任务会在下一次模型调用前看到；已结束的任务会带着原 transcript 和工作区重新拉起继续执行。催促、补充要求、改变方向或要求停止/恢复原状，都可以通过 message 传达；任务是否以及如何执行由 worker 判断。",
+                "send_message_worker",
+                "Send a message to an worker. A working worker receives it at its next step; an idle worker starts a new turn with it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -592,8 +593,8 @@ impl Manager {
                 }),
             ),
             llm::new_tool(
-                "schedule_task",
-                "管理定时任务：到点自动拉起后台 worker 执行，支持一次、每天、每周、固定间隔，以及延迟汇报。action=add 新建，list 查看，update 修改/暂停/启用，delete 删除。",
+                "schedule_worker",
+                "定时启动新的 AI worker，每次触发都消耗推理资源。适合需要分析或应变的任务，也适合不值得专门开发的短期低频任务。长期或高频的固定流程优先用 dispatch 部署独立自动化。支持一次、每天、每周、固定间隔，以及延迟汇报。action=add 新建，list 查看，update 修改/暂停/启用，delete 删除。",
                 json!({
                     "type": "object",
                     "properties": {

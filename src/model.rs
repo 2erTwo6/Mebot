@@ -38,7 +38,7 @@ pub const IMAGE_DUPLICATE: &str = "duplicate";
 pub const IMAGE_FAILED: &str = "failed";
 
 pub const TASK_RUNNING: &str = "running";
-pub const TASK_FINISHED: &str = "finished";
+pub const TASK_INACTIVE: &str = "inactive";
 pub const TASK_ABNORMAL: &str = "abnormal";
 
 pub const TRIGGER_MENTION: &str = "mention";

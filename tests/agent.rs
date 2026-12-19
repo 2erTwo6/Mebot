@@ -104,7 +104,7 @@ async fn wait_task_done(store: &Store, task_id: &str, want: &str) -> bool {
                 .get_task(task_id)
                 .ok()
                 .flatten()
-                .map(|t| t.status == model::TASK_FINISHED && t.result == want)
+                .map(|t| t.status == model::TASK_INACTIVE && t.result == want)
                 .unwrap_or(false)
         },
         Duration::from_secs(4),
@@ -145,7 +145,16 @@ async fn dispatch_worker_finishes_and_notifies_frontdesk() {
         .unwrap();
     assert_eq!(msgs.len(), 2);
     assert!(msgs[0].plain_text().contains("[系统通知]"));
+    assert!(msgs[0].plain_text().contains("[任务空闲]"));
     assert!(msgs[0].plain_text().contains("完成了"));
+    let request = frontdesk_llm.requests.lock().unwrap()[0].clone();
+    let tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "send_message_worker")
+        .unwrap();
+    assert_eq!(tool["function"]["description"], "Send a message to an worker. A working worker receives it at its next step; an idle worker starts a new turn with it.");
     assert_eq!(msgs[1].role, "assistant");
     assert_eq!(msgs[1].plain_text(), "好的，任务完成");
 
@@ -213,7 +222,32 @@ async fn worker_bash_tool_runs_and_transcript_is_persisted() {
 }
 
 #[tokio::test]
-async fn interject_resumes_finished_task_with_original_context() {
+async fn send_message_worker_delivers_to_running_task_at_next_step() {
+    let worker = MockLlm::start(vec![content_response("完成")]).await;
+    let frontdesk = MockLlm::start(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, manager) = build_manager(dir.path(), &frontdesk, &worker, MockOneBot::new());
+    let session = store
+        .ensure_session(model::CHAT_PRIVATE, 10001, "主人")
+        .unwrap();
+    manager.start();
+    // 在单线程运行时让出执行权前发送消息，保证 worker 还没开始第一步。
+    let task = manager.dispatch(&session, "运行中", "做事").unwrap();
+    manager
+        .send_message_worker(&session.id, &task.id, "补充要求")
+        .await
+        .unwrap();
+    assert!(wait_task_done(&store, &task.id, "完成").await);
+    assert_eq!(worker.request_count(), 1);
+    let request = worker.requests.lock().unwrap()[0].clone();
+    let last = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], "[前台消息]\n补充要求");
+    manager.close().await;
+}
+
+#[tokio::test]
+async fn send_message_worker_resumes_inactive_task_with_original_context() {
     let worker_llm = MockLlm::start(vec![
         content_response("第一次完成"),
         content_response("第二次完成"),
@@ -230,7 +264,7 @@ async fn interject_resumes_finished_task_with_original_context() {
     let task = manager.dispatch(&session, "续跑任务", "做事").unwrap();
     assert!(wait_task_done(&store, &task.id, "第一次完成").await);
     manager
-        .interject(&session.id, &task.id, "继续做")
+        .send_message_worker(&session.id, &task.id, "继续做")
         .await
         .unwrap();
     assert!(wait_task_done(&store, &task.id, "第二次完成").await);
@@ -241,7 +275,7 @@ async fn interject_resumes_finished_task_with_original_context() {
         m["role"] == "user"
             && m["content"]
                 .as_str()
-                .map(|s| s.contains("[前台插话]\n继续做"))
+                .map(|s| s.contains("[前台消息]\n继续做"))
                 .unwrap_or(false)
     }));
     let runs: Vec<String> = {
@@ -522,7 +556,7 @@ async fn scheduled_report_waits_for_report_after_offset() {
             || {
                 store
                     .list_tasks(&session.id, 10)
-                    .map(|tasks| tasks.len() == 1 && tasks[0].status == model::TASK_FINISHED)
+                    .map(|tasks| tasks.len() == 1 && tasks[0].status == model::TASK_INACTIVE)
                     .unwrap_or(false)
             },
             Duration::from_secs(3)
@@ -633,7 +667,7 @@ async fn worker_ask_is_answered_by_frontdesk_and_task_continues() {
                     .get_task(&task.id)
                     .ok()
                     .flatten()
-                    .map(|t| t.status == model::TASK_FINISHED)
+                    .map(|t| t.status == model::TASK_INACTIVE)
                     .unwrap_or(false)
             },
             Duration::from_secs(2)

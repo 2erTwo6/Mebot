@@ -21,7 +21,7 @@ Mebot 是一个面向个人自用的 QQ Bot 框架：**私聊是生产力 Agent�
 
 1. **前台只调度，后台只执行**
    - Frontdesk 不执行 shell，不读文件系统，不查数据库；需要实际工作时必须 `dispatch`。
-   - Worker 每个任务独立上下文，不继承其他任务或私聊历史。任务结束后仍可通过 `interject` 带原 transcript 和工作区续跑同一个任务；续跑也不会看到私聊历史或其他任务。
+   - Worker 每个任务独立上下文，不继承其他任务或私聊历史。worker 空闲后仍可通过 `send_message_worker` 带原 transcript 和工作区续跑同一个任务；续跑也不会看到私聊历史或其他任务。
 
 2. **System prompt 保持静态**
    - 不注入当前时间、运行中任务、等待回答、动态昵称等每轮变化的状态。
@@ -161,7 +161,7 @@ description: 一句话说明什么时候该用这个技能。
 正文：步骤、命令、注意事项。
 ```
 
-后台 worker 每个任务开始时都会重新扫描这个目录，并在任务提示里注入 `<skills>` 列表（只有名字和描述）；真正需要时，worker 自己读取 `SKILL.md` 全文。新建的技能在下一个任务生效，不需要重启 Mebot。用户要求开发 Mebot 扩展时，worker 会在技能列表里看到 `mebot-mods` 并按需加载，前台不需要额外提醒。
+后台 worker 每个任务开始时都会重新扫描这个目录，并在任务提示里注入 `<skills>` 列表（只有名字和描述）；真正需要时，worker 自己读取 `SKILL.md` 全文。新建的技能在下一个任务生效，不需要重启 Mebot。用户需要自动签到、监控、订阅等独立自动化或开发 Mebot 扩展时，worker 会在技能列表里看到 `mebot-mods` 并按需加载，前台不需要额外提醒。
 
 ---
 
@@ -224,8 +224,8 @@ description: 一句话说明什么时候该用这个技能。
 
 私聊由两个角色组成：
 
-1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`interject`、`answer_task`、`schedule_task`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。前台无权质疑后台 worker 返回的信息真假，也不自行辟谣；用户要求核实或辟谣时，前台再派新的后台任务去查证并转述结果。
-2. **Worker**：每个任务一个独立上下文，工作目录是 `data/workspace/<task_id>/`。任务结束后可由前台 `interject` 续跑，续跑沿用同一任务的原 transcript 和工作区。默认工具三个：
+1. **Frontdesk**：唯一和用户对话的 Agent。工具是 `send_file`、`dispatch`、`view_tasks`、`send_message_worker`、`answer_task`、`schedule_worker`。前台没有 shell/bash，也没有 `ls/tree/cat` 等文件读取工具。它自己不做实际工作，只理解需求、派活、查任务、定时任务、传话和交付。前台无权质疑后台 worker 返回的信息真假，也不自行辟谣；用户要求核实或辟谣时，前台再派新的后台任务去查证并转述结果。
+2. **Worker**：每个任务一个独立上下文，工作目录是 `data/workspace/<task_id>/`。worker 空闲后可由前台 `send_message_worker` 续跑，续跑沿用同一任务的原 transcript 和工作区。默认工具三个：
    - `bash`：一次性执行，必须传超时（上限 600 秒）和一句话描述，描述会作为进度记录给前台查看；
    - `read_image`：把本地图片作为视觉输入加载；
    - `ask`：需要确认时向前台提问。
@@ -234,13 +234,15 @@ description: 一句话说明什么时候该用这个技能。
 
    开启 `web_search.enabled` 后额外获得 `web_search` / `web_extract`（Tavily）。前台没有这两个工具；用户要联网查资料时由前台 `dispatch` 给 worker。
 
-   新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（固定任务说明：工作目录、工具清单、报告要求、代理提示和任务标题，写在代码里不可配置；其后可选追加 `agent.append_prompt` 里的用户要求，包在 `<user-global-instructions>` 里，默认空；最后是框架生成的 `<skills>` 技能列表）。对已结束任务插话时，会以最新 worker transcript 为基础追加一条 `[前台插话]` user 消息，再启动新的 agent run。
+   新建 worker 的上下文固定为：系统提示 `You are a helpful software engineer assistant.` + 第一条 user 消息（前台 `dispatch` 的任务书）+ 第二条 user 消息（固定任务说明：工作目录、工具清单、报告要求、代理提示和任务标题，写在代码里不可配置；其后可选追加 `agent.append_prompt` 里的用户要求，包在 `<user-global-instructions>` 里，默认空；最后是框架生成的 `<skills>` 技能列表）。向空闲的 worker 发送消息时，会以最新 worker transcript 为基础追加一条 `[前台消息]` user 消息，再启动新的 agent run。
 
-任务状态只有三种：`running`（进行中）、`finished`（已结束）、`abnormal`（异常退出）。LLM/API 错误、Mebot 被杀或进程异常退出导致的中断都会标记为 `abnormal`。
+任务状态只有三种：`running`（进行中）、`inactive`（空闲）、`abnormal`（异常退出）。LLM/API 错误、Mebot 被杀或进程异常退出导致的中断都会标记为 `abnormal`。
 
 #### 定时任务
 
-`schedule_task` 一个工具覆盖增删改查，`action` 取 `add` / `list` / `update` / `delete`：
+到点需要 AI 分析或生成内容时，用 `schedule_worker`。自动签到、定期备份等固定流程由前台立即 `dispatch`，交给 worker 部署独立脚本或 mod。它们由操作系统调度，不在定时 worker 列表中。
+
+`schedule_worker` 支持增删改查，`action` 取 `add` / `list` / `update` / `delete`：
 
 - 重复规则：
   - `repeat: "once"` + `at: "2026-12-01 05:00"`：只执行一次；
@@ -262,7 +264,7 @@ description: 一句话说明什么时候该用这个技能。
 - 普通文本超过 1500 个字符（按 Unicode 字符数，不是字节数）时，改用单节点合并转发发送（`send_group_forward_msg` / `send_private_forward_msg`）；不超过 1500 字符时作为单条普通消息发送。群聊转发节点会先按现有规则解析 `@QQ号`。`max_output_bytes` 现在只限制 bash 捕获输出，不再截断工具结果或上下文。
 - 收到合并转发消息时会调用 SnowLuma 的 `get_forward_msg` 展开节点，把发送者昵称和文本写进 `[合并转发]` 占位段；图片会作为真实图片进入媒体下载和视觉上下文，表情、语音、视频和文件只保留类型标记。展开不做层级、节点数或文本长度限制（仅用 forward id 防止循环引用）。
 - `ask` 会把问题发给 frontdesk；frontdesk 可以自己用 `answer_task` 回答，也可以转述给用户，等用户回复后再 `answer_task`。等待上限 `agent.ask_timeout`，超时后台拿到的答复是"等待超时"。
-- `interject`：给后台任务传话。运行中的任务会在下一次模型调用前看到；已结束的任务会带原 transcript 和工作区重新拉起同一个任务继续执行。可以催促、补充要求、改变方向，也可以要求停止或恢复原状；由 worker 自行判断和执行。不存在单独的撤回参数或“已撤销”状态。
+- `send_message_worker`：给后台任务传话。运行中的任务会在下一次模型调用前看到；空闲的 worker 会沿用原 transcript 和工作区开启新一轮执行。可以催促、补充要求、改变方向，也可以要求停止或恢复原状；由 worker 自行判断和执行。不存在单独的撤回参数或“已撤销”状态。
 - 交付文件：`send_file` 把文件复制到 `agent.outbox`，再按扩展名选通道：
   - 图片（png/jpg/jpeg/gif/webp/bmp）默认发图片消息（`image` 段），聊天里直接显示；这是软约束，前台判断用户要原图/原始画质或格式不合适时可以传 `channel=file` 强制走文件通道。
   - 视频（mp4/m4v/mov）不超过 100 MiB 发视频消息（`video` 段）；超过 100 MiB 是硬约束，一律走文件通道。
@@ -293,7 +295,7 @@ SnowLuma ──反向 WS──▶ src/onebot（事件 / action RPC）
    （每群串行）         （每会话串行）          （下载→哈希→去重→VLM）  （每 15s）
           │                   │                                       │
           ▼                   ▼                                       ▼
-   group LLM           frontdesk LLM ── schedule_task ──▶ scheduled_tasks
+   group LLM           frontdesk LLM ── schedule_worker ──▶ scheduled_tasks
           │                   ├─ dispatch ─▶ worker 池（bash/read_image/ask）
           │                   ├─ send_file ─▶ outbox ─▶ SnowLuma
           │                   └─ 通知/提问 ◀──────────┘
@@ -395,7 +397,7 @@ cargo test
 - `src/media.rs`：下载、pHash/dHash、sha 与近似去重、只调用一次 VLM，以及失败/重试路径。
 - `src/onebot/`：反向 WS 鉴权、事件接收、action echo 与失败响应。
 - `src/reply.rs`：触发、判断模型评级、prompt、引用/@ 转换、`<NONE>`、`/bz` 闭嘴。
-- `src/agent/`：frontdesk 派活 → worker → bash 工具 → 通知/交付、interject 续跑、异常任务恢复、定时任务调度。
+- `src/agent/`：frontdesk 派活 → worker → bash 工具 → 通知/交付、send_message_worker 续跑、异常任务恢复、定时任务调度。
 - `src/app/`：真实反向 WS → 群/私聊消息入库 → 触发 → 发送的端到端流程，`/sid`、`/clear` 命令，以及 Webhook 鉴权、状态码与注入。
 - `src/schedule.rs`：每天/每周/间隔/一次规则、下次执行时间与汇报偏移。
 - `src/websearch.rs`：Tavily 搜索/网页提取客户端与共享工具 schema。

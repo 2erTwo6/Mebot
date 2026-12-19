@@ -6,7 +6,7 @@ use mebot::imagehash;
 use mebot::model::{
     self, ImageAsset, Message, Part, ScheduledTask, Task, CHAT_GROUP, IMAGE_DONE,
     IMAGE_PENDING_CAPTION, IMAGE_PENDING_DOWNLOAD, ROLE_ASSISTANT, ROLE_USER, TASK_ABNORMAL,
-    TASK_FINISHED, TASK_RUNNING,
+    TASK_INACTIVE, TASK_RUNNING,
 };
 use mebot::prompt;
 use mebot::schedule;
@@ -254,7 +254,7 @@ fn store_tasks_runs_scheduled_and_bash_calls() {
         .unwrap()
         .is_empty());
     store
-        .finish_task("task-1", TASK_FINISHED, "result", "", &[])
+        .finish_task("task-1", TASK_INACTIVE, "result", "", &[])
         .unwrap();
     assert_eq!(store.list_due_task_reports(now, 10).unwrap().len(), 0);
     let due = store.list_due_task_reports(now + 20_000, 10).unwrap();
@@ -301,7 +301,7 @@ fn store_tasks_runs_scheduled_and_bash_calls() {
         .save_agent_run_transcript("run-1", "[]", 10, 20)
         .unwrap();
     store
-        .finish_agent_run("run-1", TASK_FINISHED, "[1]", "", 10, 20)
+        .finish_agent_run("run-1", TASK_INACTIVE, "[1]", "", 10, 20)
         .unwrap();
     let (id, transcript) = store.latest_agent_run("task-1").unwrap();
     assert_eq!(id, "run-1");

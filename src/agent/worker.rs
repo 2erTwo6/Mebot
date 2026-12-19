@@ -96,9 +96,9 @@ impl Manager {
                     Some(INTERRUPTED_TASK_ERROR.to_string()),
                 );
             }
-            let notes = tr.drain_interject();
+            let notes = tr.drain_messages();
             if !notes.is_empty() {
-                messages.push(llm::user_text(format!("[前台插话]\n{}", notes.join("\n"))));
+                messages.push(llm::user_text(format!("[前台消息]\n{}", notes.join("\n"))));
                 self.persist_run_progress(tr, &messages, &usage);
             }
             let req = LlmRequest {
@@ -141,11 +141,11 @@ impl Manager {
             });
             self.persist_run_progress(tr, &messages, &usage);
             if resp.tool_calls.is_empty() {
-                let (notes, stop) = tr.finish_interject_loop_either_drains();
+                let (notes, stop) = tr.drain_or_close_inbox();
                 if stop {
                     return (resp.content, messages, usage, None);
                 }
-                messages.push(llm::user_text(format!("[前台插话]\n{}", notes.join("\n"))));
+                messages.push(llm::user_text(format!("[前台消息]\n{}", notes.join("\n"))));
                 self.persist_run_progress(tr, &messages, &usage);
                 continue;
             }
@@ -357,8 +357,8 @@ impl Manager {
                 Ok(a) => Ok(a),
                 Err(_) => Err("询问通道已关闭".to_string()),
             },
-            note = wait_interject_for_ask(tr, &token) => match note {
-                Some(n) => Ok(format!("前台插话：{}", n)),
+            note = wait_for_worker_message(tr, &token) => match note {
+                Some(n) => Ok(format!("前台消息：{}", n)),
                 None => Err("canceled".to_string()),
             },
             _ = tokio::time::sleep(wait) => Ok("等待回答超时，请根据已有信息自行决定或结束任务。".to_string()),
@@ -561,11 +561,11 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, buf: Arc<Ca
     }
 }
 
-async fn wait_interject_for_ask(tr: &TaskRun, token: &CancellationToken) -> Option<String> {
+async fn wait_for_worker_message(tr: &TaskRun, token: &CancellationToken) -> Option<String> {
     loop {
-        let notified = tr.interject_notify.notified();
+        let notified = tr.message_notify.notified();
         {
-            let mut state = tr.interject.lock().unwrap();
+            let mut state = tr.inbox.lock().unwrap();
             if let Some(msg) = state.queue.pop_front() {
                 return Some(msg);
             }
