@@ -1,0 +1,19 @@
+# Build output
+/target/
+/bin/
+/dist/
+
+# Local toolchain and caches
+/.toolchain/
+
+# Runtime data
+/data/
+/skills/
+/mebot.yaml
+*.local.yaml
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
