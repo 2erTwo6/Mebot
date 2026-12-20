@@ -266,7 +266,7 @@ impl Manager {
                 };
             }
             let req = LlmRequest {
-                messages: messages.clone(),
+                messages: frontdesk_context(&messages, self.cfg.agent.view_tasks_keep_messages),
                 tools: tools.clone(),
             };
             let resp = tokio::select! {
@@ -442,29 +442,17 @@ impl Manager {
                 let args: Args = serde_json::from_str(&raw).unwrap_or_default();
                 if !args.task_id.trim().is_empty() {
                     let task = self.find_task(&session.id, &args.task_id)?;
-                    let limit = if args.limit == 0 { 20 } else { args.limit };
-                    let calls = self
+                    let (_, transcript) = self
                         .store
-                        .list_bash_calls(&task.id, limit)
+                        .latest_agent_run(&task.id)
                         .map_err(|e| e.to_string())?;
-                    let mut b = format!(
-                        "#{} [{}] {}\n",
+                    let b = format!(
+                        "#{} [{}] {}\n{}",
                         short_id(&task.id),
                         status_word(&task.status),
-                        task.title
+                        task.title,
+                        worker_call_history(&transcript, args.limit)?
                     );
-                    if calls.is_empty() {
-                        b.push_str("还没有 bash 调用记录。");
-                    } else {
-                        b.push_str(&format!("bash 调用记录（{} 条）：\n", calls.len()));
-                        for c in calls {
-                            b.push_str(&format!(
-                                "{}  {}\n",
-                                format_local_hms(c.created_at),
-                                c.description
-                            ));
-                        }
-                    }
                     return Ok(ToolOutcome::Continue(b.trim().to_string()));
                 }
                 let mut limit = args.limit;
@@ -559,12 +547,12 @@ impl Manager {
             ),
             llm::new_tool(
                 "view_tasks",
-                "不传 task_id：列出最近任务（默认 5 条）。传 task_id：查看该任务最近的 bash 调用描述，用来判断进度。",
+                "不传 task_id：列出最近任务（默认 5 条）。传 task_id：按时间顺序查看 worker 全部工具调用的名称和参数，不含响应。调用记录不能证明执行成功。",
                 json!({
                     "type": "object",
                     "properties": {
                         "task_id": {"type": "string", "description": "任务 id 或前缀；省略则只列任务"},
-                        "limit": {"type": "integer", "description": "条数；查任务时默认 20，传 -1 看全部；列任务时默认 5，上限 50"}
+                        "limit": {"type": "integer", "description": "条数；查详情默认全部，正数只看最近 N 次调用；列任务时默认 5，上限 50"}
                     }
                 }),
             ),
@@ -1093,14 +1081,77 @@ fn marshal_context_trace(transcript: &[LlmMessage]) -> String {
     serde_json::to_string(&items).unwrap_or_default()
 }
 
-fn format_local_hms(ms: i64) -> String {
-    match chrono::TimeZone::timestamp_millis_opt(&chrono::Utc, ms).single() {
-        Some(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%H:%M:%S")
-            .to_string(),
-        None => String::new(),
+fn worker_call_history(transcript: &str, limit: i64) -> std::result::Result<String, String> {
+    // 续跑会继承之前的消息。只解析最新记录中的调用，跳过响应、图片和推理。
+    #[derive(Deserialize)]
+    struct Entry {
+        role: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
     }
+
+    let entries: Vec<Entry> = if transcript.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(transcript).map_err(|e| format!("无法解析 worker 历史：{e}"))?
+    };
+    let calls: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.role == "assistant")
+        .flat_map(|entry| entry.tool_calls)
+        .collect();
+    if calls.is_empty() {
+        return Ok("还没有工具调用记录。".to_string());
+    }
+    let start = if limit > 0 {
+        calls.len().saturating_sub(limit as usize)
+    } else {
+        0
+    };
+    let mut text = format!(
+        "工具调用记录（显示 {} 条，共 {} 条）",
+        calls.len() - start,
+        calls.len()
+    );
+    for (i, call) in calls.iter().enumerate().skip(start) {
+        text.push_str(&format!(
+            "\n{}. {} {}",
+            i + 1,
+            call.function.name,
+            call.function.arguments
+        ));
+    }
+    Ok(text)
+}
+
+// 仅在发给模型的副本中卸载，保留原始 trace 和工具协议所需的调用 ID。
+fn frontdesk_context(messages: &[LlmMessage], keep: usize) -> Vec<LlmMessage> {
+    if keep == 0 || messages.len() <= keep {
+        return messages.to_vec();
+    }
+    let mut pending = std::collections::HashSet::new();
+    let mut context = Vec::with_capacity(messages.len());
+    let (old, recent) = messages.split_at(messages.len() - keep);
+    for msg in old {
+        if msg.role == "assistant" {
+            pending.clear();
+            for call in &msg.tool_calls {
+                if call.function.name == "view_tasks" {
+                    pending.insert(call.id.as_str());
+                }
+            }
+        } else if msg.role == "tool" {
+            if let Some(id) = msg.tool_call_id.as_deref() {
+                if pending.remove(id) {
+                    context.push(llm::tool_result(id, "工具响应已从上下文中卸载"));
+                    continue;
+                }
+            }
+        }
+        context.push(msg.clone());
+    }
+    context.extend_from_slice(recent);
+    context
 }
 
 fn absolute_path(path: &str) -> std::result::Result<PathBuf, String> {
@@ -1119,4 +1170,70 @@ fn base_name(path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string()
+}
+
+#[cfg(test)]
+mod view_tasks_tests {
+    use super::*;
+
+    #[test]
+    fn history_includes_only_calls_and_limits_by_call() {
+        let raw = json!([
+            {"role":"assistant", "content":"hidden", "reasoning_content":"hidden", "tool_calls":[
+                {"function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}},
+                {"function":{"name":"web_search","arguments":"{\"query\":\"天气\"}"}}
+            ]},
+            {"role":"tool","content":"hidden result"},
+            {"role":"user","content":"hidden user"}
+        ])
+        .to_string();
+        let all = worker_call_history(&raw, 0).unwrap();
+        assert!(all.contains("1. bash {\"command\":\"pwd\"}\n2. web_search {\"query\":\"天气\"}"));
+        assert!(!all.contains("hidden"));
+        assert_eq!(all, worker_call_history(&raw, -1).unwrap());
+        let last = worker_call_history(&raw, 1).unwrap();
+        assert!(!last.contains("bash"));
+        assert!(last.contains("web_search"));
+        assert_eq!(
+            worker_call_history("[]", 0).unwrap(),
+            "还没有工具调用记录。"
+        );
+    }
+
+    #[test]
+    fn unloads_only_view_tasks_after_seven_following_messages() {
+        let calls: LlmMessage = serde_json::from_value(json!({
+            "role":"assistant", "tool_calls":[
+                {"id":"v","function":{"name":"view_tasks"}},
+                {"id":"d","function":{"name":"dispatch"}}
+            ]
+        }))
+        .unwrap();
+        let trace = marshal_context_trace(&[
+            calls,
+            llm::tool_result("v", "history"),
+            llm::tool_result("d", "dispatched"),
+        ]);
+        let mut messages = Vec::new();
+        prompt::append_context_trace(&mut messages, &trace);
+        messages.extend((0..5).map(|_| llm::user_text("next")));
+        assert_eq!(
+            frontdesk_context(&messages, 7)[1].content.as_text(),
+            "history"
+        );
+        messages.push(llm::user_text("next"));
+        let context = frontdesk_context(&messages, 7);
+        assert_eq!(context[1].content.as_text(), "工具响应已从上下文中卸载");
+        assert_eq!(context[1].tool_call_id.as_deref(), Some("v"));
+        assert_eq!(messages[1].content.as_text(), "history");
+        messages.push(llm::user_text("next"));
+        assert_eq!(
+            frontdesk_context(&messages, 7)[2].content.as_text(),
+            "dispatched"
+        );
+        assert_eq!(
+            frontdesk_context(&messages, 0)[1].content.as_text(),
+            "history"
+        );
+    }
 }

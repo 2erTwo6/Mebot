@@ -223,6 +223,7 @@ agent:
   max_parallel_tasks: 5
   # 0 表示不限制工具循环轮数（只受 task_timeout 等时间约束）
   frontdesk_steps: 0
+  view_tasks_keep_messages: 7  # view_tasks 响应后再有这么多条前台消息就卸载正文，0 表示不卸载
   max_steps: 0
   task_timeout: 0s     # 0 表示任务不设总时长上限
   ask_timeout: 30m

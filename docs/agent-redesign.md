@@ -42,7 +42,7 @@ dispatch ──▶ running ──┬── worker 正常结束 ─────�
 |---|---|
 | `send_file` | 复制到 outbox，再按类型走图片/视频消息或 `upload_private_file` |
 | `dispatch` | 建任务并启动 worker；参数是标题 + 自由格式任务提示词 |
-| `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 可看该任务最近 20 次 bash 描述，limit=-1 看全部 |
+| `view_tasks` | 不传 task_id 时列出最近任务；传 task_id 默认按时间顺序显示 worker 全部工具名和原始参数，不含响应。正数 limit 只看最近 N 次调用。前台后续消息满 agent.view_tasks_keep_messages 条（默认 7，含工具消息）后，模型上下文中的查询结果替换为“工具响应已从上下文中卸载”，原始记录保留 |
 | `send_message_worker` | 给运行中或空闲的任务传话；运行中在下一步接收，空闲时沿用原 transcript 和工作区开启新一轮执行。催促、补充、停止或恢复原状都由 message 表达，不存在单独的 cancel 参数 |
 | `answer_task` | 把答案交给卡在 `ask` 的 worker |
 | `schedule_worker` | 定时任务增删改查：`action=add/list/update/delete`，支持 once/daily/weekly/interval 与 `report_after` 汇报偏移 |
