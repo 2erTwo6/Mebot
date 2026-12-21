@@ -1,5 +1,7 @@
 //! 群聊触发判断与每群串行的回复 worker。
 
+mod flood;
+
 use crate::config::{Config, DEFAULT_SCENARIO_JUDGE_MESSAGES};
 use crate::format;
 use crate::llm::{
@@ -29,7 +31,7 @@ pub type ControlFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>
 pub type ControlFn = Box<dyn FnOnce() -> ControlFuture + Send>;
 
 enum Request {
-    Trigger(model::Trigger),
+    Trigger(model::Trigger, CancellationToken),
     Control(ControlFn),
 }
 
@@ -59,6 +61,7 @@ pub struct Engine {
     search: Mutex<Option<Arc<websearch::Client>>>,
     api: Arc<dyn OneBotApi>,
     presence: Mutex<HashMap<i64, Instant>>,
+    floods: Mutex<HashMap<i64, flood::State>>,
     mute: Mutex<HashMap<i64, Instant>>,
     workers: Mutex<HashMap<String, Arc<GroupWorker>>>,
     amnesia: Mutex<HashMap<String, AmnesiaState>>,
@@ -115,6 +118,7 @@ impl Engine {
             search: Mutex::new(None),
             api,
             presence: Mutex::new(HashMap::new()),
+            floods: Mutex::default(),
             mute: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
             amnesia: Mutex::new(HashMap::new()),
@@ -179,10 +183,31 @@ impl Engine {
         Some(w)
     }
 
+    pub(crate) fn observe_flood(&self, p: &Parsed) {
+        self.floods
+            .lock()
+            .unwrap()
+            .entry(p.peer_id)
+            .or_default()
+            .observe(p);
+    }
+
+    pub(crate) fn flood_permit(&self, group_id: i64) -> Option<CancellationToken> {
+        self.floods
+            .lock()
+            .unwrap()
+            .entry(group_id)
+            .or_default()
+            .permit(Instant::now())
+    }
+
     /// 入队一个群触发。队列无上限、不阻塞调用者。
     pub fn submit(self: &Arc<Self>, trigger: model::Trigger, group_id: i64, group_name: &str) {
+        let Some(token) = self.flood_permit(group_id) else {
+            return;
+        };
         if let Some(w) = self.worker(&trigger.session_id, group_id, group_name) {
-            w.enqueue(Request::Trigger(trigger));
+            w.enqueue(Request::Trigger(trigger, token));
         }
     }
 
@@ -455,21 +480,28 @@ impl GroupWorker {
                         error!(session = %self.session_id, error = %e, "group control failed");
                     }
                 }
-                Request::Trigger(mut trigger) => {
+                Request::Trigger(mut trigger, token) => {
+                    if token.is_cancelled() {
+                        continue;
+                    }
                     // 向后合并相邻的可合并触发。
                     loop {
                         let can_merge = matches!(
                             iter.peek(),
-                            Some(Request::Trigger(t)) if mergeable_triggers(&trigger, t)
+                            Some(Request::Trigger(t, _)) if !token.is_cancelled() && mergeable_triggers(&trigger, t)
                         );
                         if !can_merge {
                             break;
                         }
-                        if let Some(Request::Trigger(t)) = iter.next() {
+                        if let Some(Request::Trigger(t, _)) = iter.next() {
                             trigger = merge_triggers(&trigger, &t);
                         }
                     }
-                    self.reply(trigger).await;
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {}
+                        _ = self.reply(trigger) => {}
+                    }
                 }
             }
         }
@@ -519,6 +551,7 @@ impl GroupWorker {
         if messages.is_empty() {
             return;
         }
+        let messages = flood::collapse(messages);
         let (images, quotes) = match self.snapshot_assets(&messages) {
             Ok(v) => v,
             Err(err) => {
@@ -720,7 +753,7 @@ impl GroupWorker {
             return;
         }
         let count = (messages.len() / 4).max(1);
-        let chunk = messages[..count].to_vec();
+        let chunk = flood::collapse(messages[..count].to_vec());
         let images = match self.snapshot_assets(&messages) {
             Ok((images, _)) => images,
             Err(_) => HashMap::new(),
@@ -1099,6 +1132,7 @@ impl GroupWorker {
         if messages.is_empty() {
             return true;
         }
+        let messages = flood::collapse(messages);
         let quotes = match self.load_judge_quotes(&messages) {
             Ok(q) => q,
             Err(err) => {

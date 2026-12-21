@@ -264,6 +264,7 @@ impl App {
     }
 
     async fn submit_group_trigger(&self, p: &Parsed, session: &Session, wake: bool) {
+        self.reply.observe_flood(p);
         let (mut reason, hint) =
             reply::group_trigger_reason(&self.store, &self.cfg, &session.id, p, wake);
         if reason.is_empty()
@@ -755,6 +756,7 @@ fn amnesia_user_message(p: &Parsed, session: &Session) -> Message {
         platform_message_id: (p.message_id != 0).then_some(p.message_id),
         event_time: p.time_ms,
         created_at: crate::util::now_ms(),
+        raw: String::from_utf8_lossy(&p.event.raw).into_owned(),
         ..Default::default()
     }
 }

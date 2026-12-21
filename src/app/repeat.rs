@@ -68,6 +68,9 @@ impl App {
         let session = session.clone();
         tokio::spawn(async move {
             tokio::time::sleep(GROUP_REPEAT_DELAY).await;
+            if app.reply.flood_permit(group_id).is_none() {
+                return;
+            }
             let message_id = match tokio::time::timeout(
                 Duration::from_secs(10),
                 app.onebot
