@@ -578,8 +578,69 @@ fn prompt_builders_render_group_judge_and_private() {
                 .url
                 .starts_with("data:image/png;base64,"));
             assert!(parts[0].text.as_ref().unwrap().contains("本地路径"));
+            assert_eq!(
+                parts.last().unwrap().text.as_deref(),
+                Some("\n[当前时间: 2023-11-15 06:13:20 北京时间]")
+            );
         }
         _ => panic!("expected multipart content"),
+    }
+}
+
+#[test]
+fn prompt_time_buckets_keep_history_stable_across_midnight() {
+    let start = Shanghai
+        .with_ymd_and_hms(2026, 12, 22, 23, 49, 59)
+        .unwrap()
+        .timestamp_millis();
+    let user = |seconds: i64| Message {
+        event_time: start + seconds * 1000,
+        ..text_message("s", ROLE_USER, "你好", None)
+    };
+    let history = [
+        user(0),
+        user(1),
+        text_message("s", ROLE_ASSISTANT, "晚安", None),
+        user(600),
+        Message {
+            event_time: 0,
+            created_at: start + 601_000,
+            ..user(0)
+        },
+    ];
+    for group in [false, true] {
+        let render = |messages: &[Message]| {
+            if group {
+                prompt::build_group(messages, Default::default())
+            } else {
+                prompt::build_private("sys", messages, &HashMap::new(), false)
+            }
+        };
+        let before = render(&history[..4]);
+        let after = render(&history);
+        assert_eq!(after.len(), history.len() + 1);
+        assert!(after[1]
+            .content
+            .as_text()
+            .starts_with("[2026-12-22 23:49] "));
+        assert!(after[2]
+            .content
+            .as_text()
+            .starts_with("[2026-12-22 23:50] "));
+        assert_eq!(after[3].content.as_text(), "晚安");
+        for i in 1..=3 {
+            assert_eq!(before[i].content.as_text(), after[i].content.as_text());
+            assert!(!after[i].content.as_text().contains("[当前时间:"));
+        }
+        let body = after[4].content.as_text();
+        assert!(!body.contains("2026-12-22"));
+        assert_eq!(
+            before[4].content.as_text(),
+            format!("{body}\n[当前时间: 2026-12-22 23:59:59 北京时间]")
+        );
+        let latest = after[5].content.as_text();
+        assert!(latest.starts_with("[2026-12-23 00:00] "));
+        assert!(latest.ends_with("你好\n[当前时间: 2026-12-23 00:00:00 北京时间]"));
     }
 }
 

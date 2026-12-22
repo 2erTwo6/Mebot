@@ -3,7 +3,7 @@
 use crate::config;
 use crate::llm::{self, CallFunc, Content, ContentPart, ImageUrl, Message as LlmMessage, ToolCall};
 use crate::model::{self, ContextTraceMessage, ImageAsset, Part, Trigger};
-use crate::util::format_ms;
+use crate::util::{beijing, format_ms, format_ms_in};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
@@ -157,16 +157,41 @@ pub fn group_image_text(id: &str, images: &HashMap<String, ImageAsset>) -> Strin
     model::UNAVAILABLE_PLACEHOLDER.to_string()
 }
 
-fn append_message_timestamp(text: &mut String, m: &model::Message) {
-    let ts = if m.event_time != 0 {
-        m.event_time
-    } else {
-        m.created_at
-    };
-    if ts == 0 {
-        return;
+#[derive(Default)]
+struct PromptTime {
+    bucket: Option<i64>,
+    latest: Option<(usize, i64)>,
+}
+
+impl PromptTime {
+    // 历史前缀只依赖已经遍历过的消息。北京时间与 UTC 的十分钟边界一致。
+    fn mark_user(&mut self, text: &mut String, index: usize, m: &model::Message) {
+        let ts = if m.event_time != 0 {
+            m.event_time
+        } else {
+            m.created_at
+        };
+        self.latest = (ts > 0).then_some((index, ts));
+        if ts <= 0 {
+            return;
+        }
+        let bucket = ts / 600_000;
+        if self.bucket != Some(bucket) {
+            text.push_str(&format!("[{}] ", format_ms_in(ts, &beijing())));
+            self.bucket = Some(bucket);
+        }
     }
-    text.push_str(&format!("[时间: {} 北京时间] ", format_ms(ts)));
+
+    // 仅在本轮输出中追加精确时间，跳过额外的触发提示和工具记录。
+    fn finish(self, out: &mut [LlmMessage]) {
+        if let Some((index, ts)) = self.latest {
+            let suffix = format!("\n[当前时间: {} 北京时间]", format_ms(ts));
+            match &mut out[index].content {
+                Content::Text(text) => text.push_str(&suffix),
+                Content::Parts(parts) => parts.push(text_part(suffix)),
+            }
+        }
+    }
 }
 
 fn append_message_id(text: &mut String, m: &model::Message) {
@@ -177,7 +202,7 @@ fn append_message_id(text: &mut String, m: &model::Message) {
     }
 }
 
-fn group_text_part(text: String) -> ContentPart {
+fn text_part(text: String) -> ContentPart {
     ContentPart {
         part_type: "text".into(),
         text: Some(text),
@@ -359,6 +384,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
             opts.summary.trim()
         )));
     }
+    let mut time = PromptTime::default();
     let mut last_user_was_notice = false;
     for m in messages {
         let role = if m.role == "assistant" {
@@ -373,7 +399,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
         let mut text = recall_prefix(m);
         if role == "user" {
             last_user_was_notice = notice;
-            append_message_timestamp(&mut text, m);
+            time.mark_user(&mut text, out.len(), m);
             if !notice {
                 append_message_id(&mut text, m);
                 let mut name = display_or(&m.sender_name, "群友");
@@ -426,7 +452,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
                                 } else {
                                     "[图片]"
                                 });
-                                parts.push(group_text_part(std::mem::take(&mut text)));
+                                parts.push(text_part(std::mem::take(&mut text)));
                                 parts.push(ContentPart {
                                     part_type: "image_url".into(),
                                     image_url: Some(ImageUrl {
@@ -452,7 +478,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
         }
         let content = if !parts.is_empty() {
             if !text.is_empty() {
-                parts.push(group_text_part(text));
+                parts.push(text_part(text));
             }
             Content::Parts(parts)
         } else if text.is_empty() {
@@ -483,6 +509,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
             }
         }
     }
+    time.finish(&mut out);
     out
 }
 
@@ -718,6 +745,7 @@ pub fn build_private(
     supports_vision: bool,
 ) -> Vec<LlmMessage> {
     let mut out = vec![llm::system_text(system)];
+    let mut time = PromptTime::default();
     for m in messages {
         if m.role == "assistant" {
             let text = m.plain_text();
@@ -738,7 +766,7 @@ pub fn build_private(
         }
         let mut parts: Vec<ContentPart> = Vec::new();
         let mut text = recall_prefix(m);
-        append_message_timestamp(&mut text, m);
+        time.mark_user(&mut text, out.len(), m);
         for p in &m.parts {
             match p.part_type.as_str() {
                 model::PART_TEXT => text.push_str(&p.text),
@@ -794,5 +822,6 @@ pub fn build_private(
         });
         append_context_trace(&mut out, &m.context_trace);
     }
+    time.finish(&mut out);
     out
 }

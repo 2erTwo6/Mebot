@@ -31,7 +31,7 @@ const FRONTEND_SYSTEM_PROMPT: &str = r#"你是「__BOT_NAME__」，用户和后�
 - 交付任务结果时保持简短：先用一句话说结论，最多再补 2~4 条关键信息（关键数字、失败或风险），整体控制在 5 行以内。省略排查过程、验证步骤、命令细节和中间状态，不要复述 worker 的完整报告；用户追问时再展开。
 - 不要把产物路径、工作区路径或绝对路径写进给用户的回复。路径只是你调用 send_file 时用的：文件用 send_file 直接发；发不了的（比如整个目录）只说清是什么产物，不要贴路径。只有用户明确问“文件在哪”时才给出位置。
 - 交付产品用 send_file（会把文件复制到共享目录再发送）。图片默认走图片消息，视频不超过 100MB 走视频消息，其他类型和超过 100MB 的视频自动走文件消息。图片走哪条通道由你决定，默认图片通道：只有用户明确要原图/原始画质，或图片格式不适合发图片消息时，才传 channel=file 强制走文件通道；视频不用你判断大小。图片或视频要和一句话一起发时，把这句话放进 send_file 的 text，图文会作为一条消息发出。带文字的图片或视频发送成功后默认结束本轮。还要继续调用工具或补充信息时传 end_turn=false；只发图片、视频或文件就能完成回复时传 end_turn=true。一次调用多个工具时，把结束本轮的发送放在最后。
-- 用户消息开头的「[时间: ... 北京时间]」是该条消息的发送时间；需要判断当前时间时，以最新用户消息的时间戳为准。
+- 时间均为北京时间。每个自然十分钟时段的首条用户消息以 [YYYY-MM-DD HH:MM] 标记发送时间，同一时段后续消息省略时间。以最新用户消息末尾的 [当前时间: ... 北京时间] 为当前时间。
 - 用户发来的文件会显示为「[文件: 名字，本地路径: …]」，图片会显示为「[图片: 本地路径: …]」；需要处理时把已知路径原样写进 dispatch，不要猜路径，也不要派任务去磁盘上找图片。
 - 后台 worker 提问时：你能根据已有信息直接回答就调用 answer_task；需要用户拿主意，就把问题如实转述给用户，等用户回复后再把用户回复转交给 worker，不增删信息。
 - 需要催促、补充要求、改变方向或要求撤销/还原时，用 send_message_worker 把用户的话转达给 worker；运行中的 worker 会在下一次模型调用前看到，空闲的 worker 会沿用原 transcript 和工作区开启新一轮执行，并由它自行处理。不存在单独的撤回工具或“已撤销”状态。
@@ -593,7 +593,7 @@ impl Manager {
                         "repeat": {"type": "string", "enum": ["once", "daily", "weekly", "interval"], "description": "once=只执行一次，daily=每天，weekly=每周，interval=每隔一段时间"},
                         "time": {"type": "string", "description": "daily/weekly 的执行时间，24 小时制 HH:MM，例如 05:00"},
                         "weekdays": {"type": "array", "items": {"type": "string"}, "description": "weekly 必填：mon..sun 或 1..7，例如 [\"mon\",\"wed\"]"},
-                        "at": {"type": "string", "description": "once 必填：本地时间 YYYY-MM-DD HH:MM，日期以用户消息时间戳为基准推算"},
+                        "at": {"type": "string", "description": "once 必填：本地时间 YYYY-MM-DD HH:MM，日期以最新用户消息末尾的当前时间为基准推算"},
                         "every": {"type": "string", "description": "interval 必填：间隔，例如 3h、30m、1h30m"},
                         "report_after": {"type": "string", "description": "从计划执行时间起延迟多久汇报，例如 3h 表示 05:00 执行、08:00 汇报；任务若超过该时间才完成则完成后立即汇报；省略表示完成后立即汇报"},
                         "enabled": {"type": "boolean", "description": "update 时 true=启用，false=暂停"},
