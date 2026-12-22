@@ -183,13 +183,19 @@ impl Engine {
         Some(w)
     }
 
-    pub(crate) fn observe_flood(&self, p: &Parsed) {
+    pub(crate) fn interrupt_flood_run(&self, group_id: i64) {
+        if let Some(state) = self.floods.lock().unwrap().get_mut(&group_id) {
+            state.interrupt();
+        }
+    }
+
+    pub(crate) fn observe_flood(&self, p: &Parsed) -> bool {
         self.floods
             .lock()
             .unwrap()
             .entry(p.peer_id)
             .or_default()
-            .observe(p);
+            .observe(p)
     }
 
     pub(crate) fn flood_permit(&self, group_id: i64) -> Option<CancellationToken> {
@@ -203,7 +209,11 @@ impl Engine {
 
     /// 入队一个群触发。队列无上限、不阻塞调用者。
     pub fn submit(self: &Arc<Self>, trigger: model::Trigger, group_id: i64, group_name: &str) {
-        let Some(token) = self.flood_permit(group_id) else {
+        let token = if trigger.reason == model::TRIGGER_MENTION {
+            self.token.clone()
+        } else if let Some(token) = self.flood_permit(group_id) {
+            token
+        } else {
             return;
         };
         if let Some(w) = self.worker(&trigger.session_id, group_id, group_name) {
@@ -480,7 +490,7 @@ impl GroupWorker {
                         error!(session = %self.session_id, error = %e, "group control failed");
                     }
                 }
-                Request::Trigger(mut trigger, token) => {
+                Request::Trigger(mut trigger, mut token) => {
                     if token.is_cancelled() {
                         continue;
                     }
@@ -488,12 +498,19 @@ impl GroupWorker {
                     loop {
                         let can_merge = matches!(
                             iter.peek(),
-                            Some(Request::Trigger(t, _)) if !token.is_cancelled() && mergeable_triggers(&trigger, t)
+                            Some(Request::Trigger(t, next))
+                                if !token.is_cancelled()
+                                    && !next.is_cancelled()
+                                    && mergeable_triggers(&trigger, t)
                         );
                         if !can_merge {
                             break;
                         }
-                        if let Some(Request::Trigger(t, _)) = iter.next() {
+                        if let Some(Request::Trigger(t, next)) = iter.next() {
+                            // 合并后的 @ 回复仍应独立于普通静默。
+                            if t.reason == model::TRIGGER_MENTION {
+                                token = next;
+                            }
                             trigger = merge_triggers(&trigger, &t);
                         }
                     }
@@ -537,7 +554,8 @@ impl GroupWorker {
                 }
             }
         }
-        if !e.amnesia_active(&self.session_id) {
+        let pending_vision = e.cfg.llm.group.supports_vision && self.group_caption_enabled();
+        if !pending_vision && !e.amnesia_active(&self.session_id) {
             self.wait_for_trigger_images(&trigger).await;
         }
         let group_name = self.group_name.lock().unwrap().clone();
@@ -551,12 +569,31 @@ impl GroupWorker {
         if messages.is_empty() {
             return;
         }
-        let messages = flood::collapse(messages);
-        let (images, quotes) = match self.snapshot_assets(&messages) {
-            Ok(v) => v,
-            Err(err) => {
-                error!(error = %err, "load snapshot assets");
-                return;
+        let messages = flood::collapse(messages, trigger.self_id);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (images, quotes) = loop {
+            let snapshot = match self.snapshot_assets(&messages) {
+                Ok(v) => v,
+                Err(err) => {
+                    error!(error = %err, "load snapshot assets");
+                    return;
+                }
+            };
+            // 先发图再发文字时，上一条图片可能还在下载。所有图片共用一个期限。
+            if !pending_vision
+                || Instant::now() >= deadline
+                || !snapshot.0.values().any(|a| {
+                    matches!(
+                        a.status.as_str(),
+                        model::IMAGE_PENDING_DOWNLOAD | model::IMAGE_DOWNLOADING
+                    )
+                })
+            {
+                break snapshot;
+            }
+            tokio::select! {
+                _ = e.token.cancelled() => return,
+                _ = tokio::time::sleep(GROUP_IMAGE_POLL_INTERVAL) => {}
             }
         };
         let web_search_enabled = e.search.lock().unwrap().is_some();
@@ -572,6 +609,7 @@ impl GroupWorker {
                 trigger: trigger.clone(),
                 images,
                 quotes,
+                pending_vision,
                 web_search: web_search_enabled,
                 segment: e.cfg.groups.reply.segment,
             },
@@ -630,7 +668,7 @@ impl GroupWorker {
         {
             *self.last_reply.lock().unwrap() = Some(Instant::now());
         }
-        self.maybe_compress_context(prompt_tokens).await;
+        self.maybe_compress_context(prompt_tokens, trigger.self_id).await;
     }
 
     async fn complete_with_cancel(
@@ -741,7 +779,7 @@ impl GroupWorker {
         Ok((messages, summary, false))
     }
 
-    async fn maybe_compress_context(&self, prompt_tokens: i32) {
+    async fn maybe_compress_context(&self, prompt_tokens: i32, self_id: i64) {
         let budget = self.engine.cfg.llm.group.context_budget();
         if budget <= 0 || prompt_tokens as i64 <= budget {
             return;
@@ -753,7 +791,7 @@ impl GroupWorker {
             return;
         }
         let count = (messages.len() / 4).max(1);
-        let chunk = flood::collapse(messages[..count].to_vec());
+        let chunk = flood::collapse(messages[..count].to_vec(), self_id);
         let images = match self.snapshot_assets(&messages) {
             Ok((images, _)) => images,
             Err(_) => HashMap::new(),
@@ -1132,7 +1170,7 @@ impl GroupWorker {
         if messages.is_empty() {
             return true;
         }
-        let messages = flood::collapse(messages);
+        let messages = flood::collapse(messages, trigger.self_id);
         let quotes = match self.load_judge_quotes(&messages) {
             Ok(q) => q,
             Err(err) => {

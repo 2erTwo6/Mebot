@@ -152,8 +152,8 @@ llm:
     api_key: "${LLM_API_KEY}"
     model: "${LLM_MODEL}"
 
-  # 群聊模型只看图片转述文本，不接收原图。
   group:
+    supports_vision: true  # 转述完成前直接看图，纯文本模型请设为 false
     context_budget: 524288  # 默认 512K token；输入 token 超过此值时压缩最早的 1/4 群聊消息；0 = 关闭
     timeout: 120s
 

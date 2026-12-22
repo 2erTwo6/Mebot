@@ -285,3 +285,63 @@ async fn segment_mode_splits_blank_line_paragraphs_and_quotes_only_first() {
     assert!(msgs[1].platform_message_id.is_some());
     engine.close().await;
 }
+
+#[tokio::test]
+async fn group_vision_uses_pending_image_then_caption() {
+    let llm = MockLlm::start(vec![
+        content_response("看到了"),
+        content_response("记得"),
+        content_response("橘猫"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path(), &llm.base_url);
+    cfg.llm.group.supports_vision = true;
+    cfg.llm.vlm = cfg.llm.group.clone();
+    cfg.image.caption.enabled = true;
+    let store = Arc::new(Store::open(&dir.path().join("mebot.db")).unwrap());
+    let session = store
+        .ensure_session(model::CHAT_GROUP, 1, "测试群")
+        .unwrap();
+    let path = dir.path().join("photo.png");
+    std::fs::write(&path, b"photo").unwrap();
+    let asset = model::ImageAsset {
+        id: "photo".into(),
+        status: model::IMAGE_PENDING_CAPTION.into(),
+        local_path: path.to_string_lossy().into_owned(),
+        mime: "image/png".into(),
+        ..Default::default()
+    };
+    let mut msg = user_message(&session.id, 100, "看图");
+    msg.parts.push(Part::image("photo"));
+    store
+        .insert_message_with_images(&mut msg, std::slice::from_ref(&asset))
+        .unwrap();
+    store.set_image_downloaded(&asset).unwrap();
+    assert!(store.claim_image_caption("photo").unwrap());
+    let api = MockOneBot::new();
+    let client = Arc::new(llm::Client::new(&cfg.llm.group));
+    let engine = reply::Engine::new(store.clone(), Arc::new(cfg), client, api.clone());
+    engine.submit(mention_trigger(&session.id, 100), 1, "测试群");
+    assert!(wait_for(|| !api.group_sent().is_empty(), Duration::from_secs(3)).await);
+    let first = llm.requests.lock().unwrap()[0]["messages"].to_string();
+    assert!(first.contains(&llm::data_url("image/png", b"photo")));
+    assert!(!first.contains("photo.png"));
+
+    let mut next = user_message(&session.id, 101, "还记得吗");
+    store.insert_message_with_images(&mut next, &[]).unwrap();
+    engine.submit(mention_trigger(&session.id, 101), 1, "测试群");
+    assert!(wait_for(|| api.group_sent().len() == 2, Duration::from_secs(3)).await);
+    let second = llm.requests.lock().unwrap()[1]["messages"].to_string();
+    assert!(second.contains(&llm::data_url("image/png", b"photo")));
+
+    store.set_image_caption("photo", "橘猫", "vlm").unwrap();
+    let mut last = user_message(&session.id, 102, "什么颜色");
+    store.insert_message_with_images(&mut last, &[]).unwrap();
+    engine.submit(mention_trigger(&session.id, 102), 1, "测试群");
+    assert!(wait_for(|| api.group_sent().len() == 3, Duration::from_secs(3)).await);
+    let third = llm.requests.lock().unwrap()[2]["messages"].to_string();
+    assert!(third.contains("[图片: 橘猫]"));
+    assert!(!third.contains("image_url"));
+    engine.close().await;
+}

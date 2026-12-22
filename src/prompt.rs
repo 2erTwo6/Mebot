@@ -17,6 +17,7 @@ pub struct GroupOptions {
     pub trigger: Trigger,
     pub images: HashMap<String, ImageAsset>,
     pub quotes: HashMap<i64, model::Message>,
+    pub pending_vision: bool,
     pub web_search: bool,
     pub segment: bool,
 }
@@ -135,7 +136,7 @@ fn lookup_image_asset(images: &HashMap<String, ImageAsset>, id: &str) -> Option<
     Some(a.clone())
 }
 
-/// 群聊图片只以转述文本出现；无法转述时退化为占位符。
+/// 群聊图片的纯文本表示，供摘要和无法直接看图的模型使用。
 pub fn group_image_text(id: &str, images: &HashMap<String, ImageAsset>) -> String {
     let Some(a) = lookup_image_asset(images, id) else {
         return model::UNAVAILABLE_PLACEHOLDER.to_string();
@@ -172,6 +173,14 @@ fn append_message_id(text: &mut String, m: &model::Message) {
         if pid != 0 {
             text.push_str(&format!("[消息ID:{}] ", pid));
         }
+    }
+}
+
+fn group_text_part(text: String) -> ContentPart {
+    ContentPart {
+        part_type: "text".into(),
+        text: Some(text),
+        ..Default::default()
     }
 }
 
@@ -379,6 +388,7 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
                 }
             }
         }
+        let mut parts = Vec::new();
         for p in &m.parts {
             match p.part_type.as_str() {
                 model::PART_TEXT | model::PART_NOTICE => text.push_str(&p.text),
@@ -396,7 +406,35 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
                 }
                 model::PART_REPLY => text.push_str(&quote_text(p.message_id, &opts.quotes)),
                 model::PART_FILE => text.push_str(&file_text(p)),
-                model::PART_IMAGE => text.push_str(&group_image_text(&p.image_id, &opts.images)),
+                model::PART_IMAGE => {
+                    if opts.pending_vision && role == "user" {
+                        if let Some(a) = lookup_image_asset(&opts.images, &p.image_id).filter(|a| {
+                            matches!(
+                                a.status.as_str(),
+                                model::IMAGE_PENDING_CAPTION | model::IMAGE_CAPTIONING
+                            )
+                        }) {
+                            if let Some(url) = vision_data_url(&a) {
+                                text.push_str(if a.is_sticker {
+                                    "[表情包]"
+                                } else {
+                                    "[图片]"
+                                });
+                                parts.push(group_text_part(std::mem::take(&mut text)));
+                                parts.push(ContentPart {
+                                    part_type: "image_url".into(),
+                                    image_url: Some(ImageUrl {
+                                        url,
+                                        detail: Some("auto".into()),
+                                    }),
+                                    ..Default::default()
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    text.push_str(&group_image_text(&p.image_id, &opts.images));
+                }
                 _ => {
                     if !p.text.is_empty() {
                         text.push_str(&p.text);
@@ -406,7 +444,12 @@ pub fn build_group(messages: &[model::Message], mut opts: GroupOptions) -> Vec<L
                 }
             }
         }
-        let content = if text.is_empty() {
+        let content = if !parts.is_empty() {
+            if !text.is_empty() {
+                parts.push(group_text_part(text));
+            }
+            Content::Parts(parts)
+        } else if text.is_empty() {
             Content::Text("[空消息]".to_string())
         } else {
             Content::Text(text)
@@ -610,6 +653,24 @@ bot 身份：名字「{}」，QQ 号 {}，所在群「{}」（群号 {}）。
     vec![llm::system_text(system), llm::user_text(user)]
 }
 
+fn vision_data_url(a: &ImageAsset) -> Option<String> {
+    let path = if a.vision_path.is_empty() {
+        &a.local_path
+    } else {
+        &a.vision_path
+    };
+    let data = std::fs::read(path).ok()?;
+    if data.is_empty() {
+        return None;
+    }
+    let mime = if path != &a.local_path || a.mime.is_empty() {
+        "image/jpeg"
+    } else {
+        &a.mime
+    };
+    Some(llm::data_url(mime, &data))
+}
+
 fn resolve_private_image(
     id: &str,
     images: &HashMap<String, ImageAsset>,
@@ -633,34 +694,8 @@ fn resolve_private_image(
         String::new()
     };
     if supports_vision {
-        let vision_path = if !a.vision_path.is_empty() {
-            a.vision_path.clone()
-        } else {
-            a.local_path.clone()
-        };
-        if !vision_path.is_empty() {
-            if let Ok(data) = std::fs::read(&vision_path) {
-                if !data.is_empty() {
-                    let mime = if vision_path == a.vision_path && a.vision_path != a.local_path {
-                        "image/jpeg".to_string()
-                    } else if !a.mime.is_empty() {
-                        a.mime.clone()
-                    } else {
-                        "image/jpeg".to_string()
-                    };
-                    return (
-                        path_label,
-                        format!(
-                            "data:{};base64,{}",
-                            mime,
-                            base64::Engine::encode(
-                                &base64::engine::general_purpose::STANDARD,
-                                data
-                            )
-                        ),
-                    );
-                }
-            }
+        if let Some(url) = vision_data_url(&a) {
+            return (path_label, url);
         }
     }
     if !path_label.is_empty() {

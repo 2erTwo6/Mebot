@@ -389,3 +389,47 @@ async fn group_and_private_events_trigger_replies_and_commands() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn flood_allows_first_mention_and_resets_after_interruption() {
+    let mut h = build_harness().await;
+    h.group_llm.push(content_response("又收到啦"));
+    let event = |id, sender, mention| {
+        let mut message = vec![json!({"type":"text","data":{"text":"你好"}})];
+        if mention {
+            message.insert(0, json!({"type":"at","data":{"qq":"999"}}));
+        }
+        json!({
+            "time": 1_700_000_000, "self_id":999, "post_type":"message",
+            "message_type":"group", "group_id":12345, "user_id":sender,
+            "message_id":id, "message":message, "sender":{"user_id":sender,"role":"member"}
+        })
+    };
+    for id in 1..=5 {
+        h.send_event(event(id, 42, false)).await;
+    }
+    h.send_event(event(6, 42, true)).await;
+    let first = h.next_action().await;
+    assert_eq!(first["params"]["message"][0]["data"]["id"], "6");
+    h.respond_action(&first, 7001).await;
+    for id in 7..=11 {
+        h.send_event(event(id, 42, true)).await;
+    }
+    assert!(
+        wait_for(
+            || h.store
+                .get_message_by_platform_id("qq:group:12345", 11)
+                .unwrap()
+                .is_some(),
+            Duration::from_secs(2)
+        )
+        .await
+    );
+    h.send_event(event(12, 43, false)).await;
+    h.send_event(event(13, 42, true)).await;
+    let second = h.next_action().await;
+    assert_eq!(second["params"]["message"][0]["data"]["id"], "13");
+    h.respond_action(&second, 7002).await;
+    assert_eq!(h.group_llm.request_count(), 2);
+    h.shutdown().await;
+}

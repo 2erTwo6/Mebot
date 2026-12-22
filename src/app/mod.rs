@@ -233,9 +233,11 @@ impl App {
         };
         if let Some((name, args)) = parse_command(&p.text) {
             if can_handle_group_command(&self.cfg, &p, &name) {
+                self.reply.interrupt_flood_run(p.peer_id);
                 self.handle_group_command(&p, &session, &name, &args).await;
                 return;
             } else if is_quiet_command(&name) {
+                self.reply.interrupt_flood_run(p.peer_id);
                 debug!(group_id = p.peer_id, sender_id = p.sender_id, role = %p.sender_role, "ignore quiet command from unauthorized sender");
                 return;
             }
@@ -264,7 +266,9 @@ impl App {
     }
 
     async fn submit_group_trigger(&self, p: &Parsed, session: &Session, wake: bool) {
-        self.reply.observe_flood(p);
+        if self.reply.observe_flood(p) {
+            return;
+        }
         let (mut reason, hint) =
             reply::group_trigger_reason(&self.store, &self.cfg, &session.id, p, wake);
         if reason.is_empty()
