@@ -602,7 +602,7 @@ impl GroupWorker {
             prompt::GroupOptions {
                 metacognition: e.cfg.groups.metacognition.clone(),
                 bot_name: e.cfg.bot_name.clone(),
-                persona: e.cfg.persona.clone(),
+                persona: e.cfg.group_persona().to_owned(),
                 group_name,
                 group_id: self.group_id,
                 self_id: trigger.self_id,
@@ -1185,7 +1185,7 @@ impl GroupWorker {
             prompt::JudgeOptions {
                 bot_name: e.cfg.bot_name.clone(),
                 bot_qq: trigger.self_id,
-                persona: e.cfg.persona.clone(),
+                persona: e.cfg.group_persona().to_owned(),
                 criteria: cfg.criteria.clone(),
                 group_name,
                 group_id: self.group_id,

@@ -61,7 +61,10 @@ impl<'de> Deserialize<'de> for DurationMs {
 pub struct Config {
     pub owner_qq: i64,
     pub bot_name: String,
+    /// 旧配置的共享人设，仅在对应场景未配置时使用。
     pub persona: String,
+    pub private_persona: Option<String>,
+    pub group_persona: Option<String>,
     pub timezone: String,
     pub data_dir: PathBuf,
     pub onebot: OneBotConfig,
@@ -86,6 +89,8 @@ impl Default for Config {
             owner_qq: 0,
             bot_name: "Mebot".to_string(),
             persona: String::new(),
+            private_persona: None,
+            group_persona: None,
             timezone: "Asia/Shanghai".to_string(),
             data_dir: PathBuf::from("./data"),
             onebot: OneBotConfig::default(),
@@ -624,6 +629,14 @@ fn resolve_llm(llm: &mut LlmConfig) {
 }
 
 impl Config {
+    pub fn private_persona(&self) -> &str {
+        self.private_persona.as_deref().unwrap_or(&self.persona).trim()
+    }
+
+    pub fn group_persona(&self) -> &str {
+        self.group_persona.as_deref().unwrap_or(&self.persona).trim()
+    }
+
     /// 校验字段并规范化依赖其他字段的默认值。
     pub fn validate(&mut self) -> Result<(), String> {
         if self.owner_qq <= 0 {
@@ -1128,6 +1141,23 @@ agent:
     }
 
     #[test]
+    fn personas_override_legacy_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        for (overrides, private, group) in [
+            ("", "共享", "共享"),
+            ("private_persona: 私聊", "私聊", "共享"),
+            ("group_persona: 群聊", "共享", "群聊"),
+            ("private_persona: ''\ngroup_persona: '  群聊  '", "", "群聊"),
+            ("private_persona: 私聊\ngroup_persona: ''", "私聊", ""),
+        ] {
+            let raw = format!("{}\npersona: 共享\n{overrides}", minimal("tok", "key"));
+            let cfg = parse(&raw, dir.path()).unwrap();
+            assert_eq!(cfg.private_persona(), private);
+            assert_eq!(cfg.group_persona(), group);
+        }
+    }
+
+    #[test]
     fn example_config_parses_with_env() {
         let vars = [
             ("LLM_BASE_URL", "http://127.0.0.1:1/v1"),
@@ -1142,10 +1172,12 @@ agent:
         let raw = include_str!("../mebot.example.yaml");
         let dir = tempfile::tempdir().unwrap();
         let cfg = parse(raw, dir.path()).unwrap();
+        assert!(cfg.private_persona().contains("温和"));
+        assert!(!cfg.private_persona().contains("毒舌群友"));
         let want = format!("主人是 QQ {}", cfg.owner_qq);
-        assert!(cfg.persona.contains(&want), "persona missing owner line");
+        assert!(cfg.group_persona().contains(&want), "persona missing owner line");
         for rule in ["毒舌群友", "1～4 句", "颜文字", "不冒充", "不编造"] {
-            assert!(cfg.persona.contains(rule), "persona missing {:?}", rule);
+            assert!(cfg.group_persona().contains(rule), "persona missing {:?}", rule);
         }
     }
 

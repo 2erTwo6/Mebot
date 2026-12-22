@@ -96,7 +96,7 @@ impl Manager {
         let mut system = FRONTEND_SYSTEM_PROMPT
             .replacen("__BOT_NAME__", &self.cfg.bot_name, 1)
             .replacen("__OWNER_QQ__", &self.cfg.owner_qq.to_string(), 1);
-        let persona = self.cfg.persona.trim();
+        let persona = self.cfg.private_persona();
         if !persona.is_empty() {
             system.push_str("\n\n人设与说话风格（优先遵守）：\n");
             system.push_str(persona);
