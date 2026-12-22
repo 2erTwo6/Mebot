@@ -2,38 +2,39 @@
 
 use crate::model::ImageHash;
 use image::imageops::{resize, FilterType};
-use image::{DynamicImage, GrayImage};
+use image::{DynamicImage, GenericImageView, GrayImage, Luma};
 
 /// 解码图片并计算两种感知哈希。
 pub fn decode(data: &[u8]) -> Result<(ImageHash, u32, u32), String> {
     let img = image::load_from_memory(data).map_err(|e| format!("decode image: {}", e))?;
     let (w, h) = (img.width(), img.height());
-    let hash = compute(&img)?;
+    let gray = grayscale(&img);
+    drop(img);
+    let hash = hash_gray(&gray);
     Ok((hash, w, h))
 }
 
 /// 从已解码图片计算 pHash 与 dHash。
 pub fn compute(img: &DynamicImage) -> Result<ImageHash, String> {
-    let gray32 = grayscale(img, 32, 32);
-    let gray9x8 = grayscale(img, 9, 8);
-    Ok(ImageHash {
-        phash: phash(&gray32, 32),
-        dhash: dhash(&gray9x8, 9, 8),
-    })
+    Ok(hash_gray(&grayscale(img)))
 }
 
-fn grayscale(img: &DynamicImage, w: u32, h: u32) -> GrayImage {
-    let rgba = img.to_rgba8();
-    let mut src = GrayImage::new(rgba.width(), rgba.height());
-    for (dst, px) in src.pixels_mut().zip(rgba.pixels()) {
-        let r = px[0] as u32;
-        let g = px[1] as u32;
-        let b = px[2] as u32;
-        // 对 8 位 RGB 使用 Rec.601 权重计算灰度。
-        let y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
-        dst.0[0] = y.min(255) as u8;
+fn hash_gray(gray: &GrayImage) -> ImageHash {
+    let gray32 = resize(gray, 32, 32, FilterType::Triangle);
+    let gray9x8 = resize(gray, 9, 8, FilterType::Triangle);
+    ImageHash {
+        phash: phash(&gray32, 32),
+        dhash: dhash(&gray9x8, 9, 8),
     }
-    resize(&src, w, h, FilterType::Triangle)
+}
+
+// 两种哈希共用一张灰度图。逐像素读取 RGBA，避免分配整张 RGBA 副本。
+fn grayscale(img: &DynamicImage) -> GrayImage {
+    GrayImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, _] = img.get_pixel(x, y).0.map(u32::from);
+        // 保留原来的 Rec.601 权重及取整方式，兼容数据库中的哈希。
+        Luma([((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as u8])
+    })
 }
 
 /// 取 8x8 最低频 DCT 系数（不含 DC），以中位数为阈值生成哈希位。

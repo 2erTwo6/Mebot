@@ -395,6 +395,20 @@ SnowLuma ──反向 WS──▶ src/onebot（事件 / action RPC）
 
 模板中以 `[web_search] ` 或 `[segment] ` 开头的行（含标记后的空格）仅在联网或分段发送开启时注入，行首标记会被移除。其他行始终注入。
 
+### Linux 上的内存回收（glibc）
+
+多线程处理图片后，glibc 可能保留已释放的堆内存，导致空闲时 RSS 仍然较高。
+在内存有限的机器上，可参考 `docs/mebot.service`，在 systemd 服务的 `[Service]` 中加入：
+
+```ini
+Environment=MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144
+```
+
+修改单元后执行 `systemctl daemon-reload`，重启服务后生效。用户级服务加 `--user`。
+这将大块分配的 mmap 阈值和堆回收阈值固定为 256 KiB，可能增加系统调用。
+它不限制解码峰值。可在相似图片负载结束后比较 `/proc/<PID>/status` 中的
+`VmRSS`（当前驻留量）和 `VmHWM`（峰值）。删除该行并重新加载、重启即可恢复默认策略。
+
 ## 开发
 
 ```bash

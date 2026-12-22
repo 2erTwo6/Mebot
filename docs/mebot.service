@@ -10,6 +10,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/mebot
+# glibc: return large temporary image buffers to the OS after use.
+Environment=MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144
 EnvironmentFile=%h/mebot/mebot.env
 ExecStart=%h/mebot/bin/mebot -config %h/mebot/mebot.yaml
 Restart=on-failure
