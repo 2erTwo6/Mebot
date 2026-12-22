@@ -103,6 +103,9 @@ webhook:
   token: ""
 
 groups:
+  # 高级选项，通常建议留空使用内置群聊元认知。自定义时复制 prompts/metacognition/group.md
+  # 再修改，路径相对于配置文件。删除规则可能影响 @、引用或工具使用。
+  metacognition_file: ""
   allow: [123456789]     # 允许处理的群号；建议先只填测试群
   allow_all: false
   triggers:

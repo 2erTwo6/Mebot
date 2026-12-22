@@ -600,6 +600,7 @@ impl GroupWorker {
         let prompt_messages = prompt::build_group(
             &messages,
             prompt::GroupOptions {
+                metacognition: e.cfg.groups.metacognition.clone(),
                 bot_name: e.cfg.bot_name.clone(),
                 persona: e.cfg.persona.clone(),
                 group_name,

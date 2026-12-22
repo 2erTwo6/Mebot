@@ -490,6 +490,23 @@ fn prompt_builders_render_group_judge_and_private() {
     assert_eq!(out[2].role, "assistant");
     assert_eq!(out[2].content.as_text(), "你好呀");
 
+    let custom = prompt::build_group(
+        &messages,
+        prompt::GroupOptions {
+            metacognition: Some("自定义规则\n[web_search] 自定义搜索\n[segment] 自定义分段".into()),
+            segment: false,
+            ..opts.clone()
+        },
+    );
+    let system = custom[0].content.as_text();
+    assert!(system.contains("测试群"));
+    assert!(system.contains("自定义规则"));
+    assert!(!system.contains("这是一个多人群聊"));
+    assert!(system.contains("自定义搜索"));
+    assert!(!system.contains("[web_search]"));
+    assert!(!system.contains("自定义分段"));
+    assert!(system.contains("你是一只猫"));
+
     let judge_msgs = vec![bot.clone(), user.clone()];
     let judge = prompt::build_proactive_judge(
         &judge_msgs,

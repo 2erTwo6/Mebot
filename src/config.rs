@@ -126,6 +126,9 @@ impl Default for OneBotConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupsConfig {
+    pub metacognition_file: String,
+    #[serde(skip)]
+    pub metacognition: Option<String>,
     pub allow: Vec<i64>,
     pub allow_all: bool,
     pub triggers: TriggerConfig,
@@ -519,6 +522,16 @@ pub fn parse(raw: &str, dir: &Path) -> Result<Config, String> {
     let mut cfg: Config =
         serde_yaml::from_str(&expanded).map_err(|e| format!("parse config: {}", e))?;
     cfg.config_dir = dir.to_path_buf();
+    let file = cfg.groups.metacognition_file.trim();
+    if !file.is_empty() {
+        let path = dir.join(file);
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("groups.metacognition_file ({}): {}", path.display(), e))?;
+        if text.trim().is_empty() {
+            return Err(format!("groups.metacognition_file 文件为空: {}", path.display()));
+        }
+        cfg.groups.metacognition = Some(text);
+    }
     if cfg.data_dir.is_relative() {
         cfg.data_dir = dir.join(&cfg.data_dir);
     }
@@ -1134,6 +1147,24 @@ agent:
         for rule in ["本座", "吾辈", "ご主人様", "1～4 句", "颜文字"] {
             assert!(cfg.persona.contains(rule), "persona missing {:?}", rule);
         }
+    }
+
+    #[test]
+    fn group_metacognition_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = minimal("tok", "key");
+        assert!(parse(&raw, dir.path()).unwrap().groups.metacognition.is_none());
+        let raw = raw.replace("groups:", "groups:\n  metacognition_file: group.md");
+        let path = dir.path().join("group.md");
+        for text in [None, Some("  ")] {
+            if let Some(text) = text {
+                fs::write(&path, text).unwrap();
+            }
+            assert!(parse(&raw, dir.path()).unwrap_err().contains("groups.metacognition_file"));
+        }
+        fs::write(&path, "自定义规则").unwrap();
+        let cfg = parse(&raw, dir.path()).unwrap();
+        assert_eq!(cfg.groups.metacognition.as_deref(), Some("自定义规则"));
     }
 
     #[test]
