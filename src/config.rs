@@ -1142,9 +1142,9 @@ agent:
         let raw = include_str!("../mebot.example.yaml");
         let dir = tempfile::tempdir().unwrap();
         let cfg = parse(raw, dir.path()).unwrap();
-        let want = format!("ご主人様是 QQ {}", cfg.owner_qq);
+        let want = format!("主人是 QQ {}", cfg.owner_qq);
         assert!(cfg.persona.contains(&want), "persona missing owner line");
-        for rule in ["本座", "吾辈", "ご主人様", "1～4 句", "颜文字"] {
+        for rule in ["毒舌群友", "1～4 句", "颜文字", "不冒充", "不编造"] {
             assert!(cfg.persona.contains(rule), "persona missing {:?}", rule);
         }
     }

@@ -366,7 +366,7 @@ SnowLuma ──反向 WS──▶ src/onebot（事件 / action RPC）
 | `webhook.*` | 仅接收 Webhook 的监听地址/路径/鉴权 token；token 留空时首次启动自动生成并写回配置 |
 | `bot_name` | 机器人名字，写入群聊系统提示 |
 | `groups.metacognition_file` | 群聊元认知文件，建议留空或省略以使用[内置规则](prompts/metacognition/group.md)。自定义时复制该文件并填写相对于配置文件的路径或绝对路径。启动时读取，文件不可读或内容为空会报错 |
-| `persona` | 追加到群聊和私聊前台系统提示末尾的人设文本：主人声明、称呼、说话风格、禁止编造/冒充等都在这里；示例配置已预置一份角色人设（「丛雨」），整段换成自己想要的即可，留空则不注入 |
+| `persona` | 追加到群聊和私聊前台系统提示末尾的人设文本：主人声明、称呼、说话风格、禁止编造/冒充等都在这里；示例配置已预置一份毒舌群友人设，整段换成自己想要的即可，留空则不注入 |
 | `groups.allow` | 群白名单；空列表 + `allow_all: false` 表示不处理任何群 |
 | `groups.triggers` | @、回复、前缀、关键词 |
 | `groups.reply` | 群回复形状与节奏：`quote` 引用触发消息、`at_sender` 额外 @ 发送者、`cooldown` 直接回复冷却、`segment` 按空行分段发送（段间随机 1.5–3.5 秒） |
